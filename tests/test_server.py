@@ -140,7 +140,7 @@ def test_todays_accumulating_rows_are_marked_partial(fake):
     ],
 )
 def test_empty_results_explain_why(fake, tool, phrase):
-    fake.data.update({p: [] for p in ("vO2_max", "enhanced_tag", "workout", "sleep_time", "daily_spo2", "heartrate")})
+    fake.data.update({p: [] for p in ("vO2_max", "enhanced_tag", "workout", "sleep_time", "daily_spo2", "daily_activity")})
     result = json.loads(getattr(server, tool)())
     assert result["rows"] == []
     assert result["note"].startswith("Oura returned no "), "say what was observed before suggesting causes"
@@ -536,34 +536,47 @@ def test_heart_rate_ranges_are_fetched_in_chunks_without_duplicates(fake):
     assert result["sample_count"] == 10 * 24 * 12
 
 
-def test_workout_periods_group_workout_labeled_heart_rate(fake):
-    start = datetime(2026, 12, 9, 17, 0).astimezone()
-    fake.data["heartrate"] = hr_samples(
-        start,
-        [
-            (6, 300, 70, "awake"),  # 17:00-17:25
-            (60, 10, 95, "workout"),  # 17:30, ten minutes
-            (2, 300, 75, "awake"),
-            (30, 10, 120, "workout"),  # 17:50, five minutes: 10 minutes after the last, a new period
-            (4, 300, 80, "awake"),  # 20 minutes awake: well past the 10-minute grouping gap
-            (3, 20, 100, "workout"),  # a 40-second blip: too short to report
-        ],
-    )
-    fake.data["workout"] = []
+def activity_day(day, classes_from_4am, met_items=None):
+    """A daily_activity row whose 5-minute classes start at 4am local, like Oura's."""
+    day_start = datetime.fromisoformat(f"{day}T04:00:00").astimezone()
+    row = {"day": day, "timestamp": day_start.isoformat(), "class_5_min": classes_from_4am}
+    if met_items is not None:
+        row["met"] = {"interval": 60, "items": met_items, "timestamp": day_start.isoformat()}
+    return row
+
+
+def test_active_periods_come_from_sustained_medium_or_high_activity(fake):
+    # 4am + 13h50m = 17:50: 40 min medium, 20 min high, then the ring comes off.
+    classes = "2" * 166 + "4" * 8 + "5" * 4 + "0" * 10
+    mets = [1.0] * (166 * 5) + [5.0] * 40 + [8.0] * 20 + [0.0] * 50
+    fake.data.update({"workout": [], "daily_activity": [activity_day("2026-12-09", classes, mets)]})
     result = json.loads(server.get_workouts("2026-12-09", "2026-12-09"))
-    periods = result["heart_rate_workout_periods"]
-    assert [(p["start"][11:16], p["minutes"], p["avg_bpm"], p["max_bpm"]) for p in periods] == [
-        ("17:30", 10, 95.0, 95),
-        ("17:50", 5, 120.0, 120),
-    ]
+    [period] = result["active_periods"]
+    assert period["start"][11:16] == "17:50" and period["end"][11:16] == "18:50"
+    assert (period["minutes"], period["medium_minutes"], period["high_minutes"]) == (60, 40, 20)
+    assert period["avg_met"] == 6.0
     assert result["rows"] == []
-    assert "Apple Health" in result["note"] and "heart_rate_workout_periods" in result["note"]
+    assert "active_periods" in result["note"]
+
+
+def test_one_quiet_slot_is_a_pause_but_two_end_the_period(fake):
+    classes = "2" * 10 + "4444" + "3" + "4444" + "22" + "5555" + "2" * 10
+    fake.data.update({"workout": [], "daily_activity": [activity_day("2026-12-09", classes)]})
+    periods = json.loads(server.get_workouts("2026-12-09", "2026-12-09"))["active_periods"]
+    assert [(p["start"][11:16], p["minutes"]) for p in periods] == [("04:50", 45), ("05:45", 20)]
+    assert periods[0]["avg_met"] is None, "no MET data, no made-up average"
+
+
+def test_short_bursts_are_not_reported(fake):
+    classes = "2" * 10 + "444" + "2" * 10 + "5" + "2" * 10  # 15 and 5 minutes
+    fake.data.update({"workout": [], "daily_activity": [activity_day("2026-12-09", classes)]})
+    assert json.loads(server.get_workouts("2026-12-09", "2026-12-09"))["active_periods"] == []
 
 
 def test_workouts_keep_oura_records_alongside_periods(fake):
     fake.data["workout"] = [{"day": "2026-12-09", "activity": "running", "id": "x", "calories": 300.456}]
-    fake.data["heartrate"] = []
+    fake.data["daily_activity"] = []
     result = json.loads(server.get_workouts("2026-12-09", "2026-12-09"))
     assert result["rows"] == [{"day": "2026-12-09", "activity": "running", "calories": 300.46}]
-    assert result["heart_rate_workout_periods"] == []
+    assert result["active_periods"] == []
     assert "note" not in result

@@ -77,3 +77,11 @@ def test_trends_over_eight_weeks():
     assert "errors" not in result
     assert result["metrics"]["sleep_score"]["days_with_data"] > 30
     assert result["metrics"]["hrv_avg"]["weekly"]
+
+
+def test_workouts_find_active_periods_over_a_month():
+    from datetime import date, timedelta
+
+    start = (date.today() - timedelta(days=30)).isoformat()
+    result = json.loads(server.get_workouts(start_date=start))
+    assert result["active_periods"], "this user works out most weeks; none in a month means detection broke"

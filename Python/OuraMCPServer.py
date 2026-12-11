@@ -67,8 +67,8 @@ EMPTY_NOTES = {
     "vO2_max": "Oura returned no VO2 max estimates for this range. Oura only estimates VO2 max after the walking "
     "test in the Oura app.",
     "workout": "Oura returned no workout records for this range. Possible reasons: no workouts were recorded, "
-    "or they were imported from another app such as Apple Health (Oura's API has not returned this user's "
-    "imported workouts). Check heart_rate_workout_periods for times Oura labeled heart rate as workout.",
+    "or they were imported from another app such as Apple Health (Oura's API doesn't return this user's "
+    "imported workouts). Check active_periods for sustained medium/high activity, which captures those workouts.",
     "session": "Oura returned no meditation, breathing or rest sessions for this range.",
     "enhanced_tag": "Oura returned no tags for this range. Possible reasons: none were logged, or they haven't synced.",
     "sleep_time": "Oura returned no bedtime guidance for this range. Oura doesn't produce it every day; try a wider "
@@ -565,38 +565,6 @@ def _heart_rate_samples(start: datetime, end: datetime) -> list[dict[str, Any]]:
     return samples
 
 
-WORKOUT_GAP = timedelta(minutes=10)  # workout-labeled samples closer than this belong to the same period
-MIN_WORKOUT_PERIOD = timedelta(minutes=2)
-
-
-def _workout_periods(samples: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Group consecutive heart-rate samples Oura labeled 'workout' into periods."""
-    periods: list[dict[str, Any]] = []
-    current: dict[str, Any] | None = None
-    for sample in samples:
-        if sample["source"] != "workout":
-            continue
-        when = datetime.fromisoformat(sample["timestamp"].replace("Z", "+00:00")).astimezone()
-        if current and when - current["end"] <= WORKOUT_GAP:
-            current["end"] = when
-            current["bpm"].append(sample["bpm"])
-        else:
-            current = {"start": when, "end": when, "bpm": [sample["bpm"]]}
-            periods.append(current)
-    return [
-        {
-            "day": p["start"].date().isoformat(),
-            "start": p["start"].isoformat(timespec="minutes"),
-            "end": p["end"].isoformat(timespec="minutes"),
-            "minutes": round((p["end"] - p["start"]).total_seconds() / 60),
-            "avg_bpm": round(statistics.fmean(p["bpm"]), 1),
-            "max_bpm": max(p["bpm"]),
-        }
-        for p in periods
-        if p["end"] - p["start"] >= MIN_WORKOUT_PERIOD
-    ]
-
-
 def _bucket_heart_rate(
     samples: list[dict[str, Any]], origin: datetime, bucket: timedelta
 ) -> tuple[list[dict[str, Any]], float | None]:
@@ -687,21 +655,75 @@ def get_heart_rate(
     return _json(payload)
 
 
+# Oura's 5-minute activity classes: 0 non-wear, 1 rest, 2 inactive, 3 low, 4 medium, 5 high.
+ACTIVE_CLASSES = {"4", "5"}
+MIN_ACTIVE_SLOTS = 4  # 20 minutes: shorter bursts are mostly walks
+SLOT = timedelta(minutes=5)
+
+
+def _active_periods(activity_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Sustained medium/high activity from each day's 5-minute activity classes.
+
+    A single quieter 5-minute slot doesn't end a period (a pause between sets); two do."""
+    periods = []
+    for row in activity_rows:
+        classes = row.get("class_5_min") or ""
+        if not classes or not row.get("timestamp"):
+            continue
+        day_start = datetime.fromisoformat(row["timestamp"])  # Oura's activity day starts at 4am local
+        met = row.get("met") or {}
+        met_items = met.get("items") or []
+        met_start = datetime.fromisoformat(met["timestamp"]) if met.get("timestamp") else day_start
+        met_interval = timedelta(seconds=met.get("interval") or 60)
+
+        i = 0
+        while i < len(classes):
+            if classes[i] not in ACTIVE_CLASSES:
+                i += 1
+                continue
+            first = last = i
+            j = i + 1
+            while j < len(classes) and j - last <= 2:
+                if classes[j] in ACTIVE_CLASSES:
+                    last = j
+                j += 1
+            if last - first + 1 >= MIN_ACTIVE_SLOTS:
+                start = day_start + SLOT * first
+                end = day_start + SLOT * (last + 1)
+                mets = [m for k, m in enumerate(met_items) if start <= met_start + met_interval * k < end]
+                span = classes[first : last + 1]
+                periods.append(
+                    {
+                        "day": row["day"],
+                        "start": start.astimezone().isoformat(timespec="minutes"),
+                        "end": end.astimezone().isoformat(timespec="minutes"),
+                        "minutes": (last - first + 1) * 5,
+                        "high_minutes": span.count("5") * 5,
+                        "medium_minutes": span.count("4") * 5,
+                        "avg_met": round(statistics.fmean(mets), 1) if mets else None,
+                    }
+                )
+            i = last + 1
+    return periods
+
+
 @tool
 def get_workouts(start_date: str | None = None, end_date: str | None = None) -> str:
     """Workouts in two parts:
 
     rows: Oura's workout records (activity type, start/end time, calories, distance, intensity, source). Oura's API
-    has not returned workouts this user imported from Apple Health, so rows can be empty on days with workouts.
+    does not return workouts this user imports from Apple Health, so rows are usually empty.
 
-    heart_rate_workout_periods: times Oura labeled heart rate as "workout" (start, end, minutes, average and max
-    bpm), grouped from the heart-rate data. These capture imported workouts too, but are not confirmed workouts:
-    report them as "heart rate Oura labeled as workout", without naming an activity type."""
+    active_periods: every stretch of 20+ minutes of sustained medium or high activity from Oura's 5-minute activity
+    record (start, end, minutes, high/medium minutes, average MET). This is where this user's workouts show up.
+    The activity type is unknown, so describe them as active periods or likely workouts, not as a named sport. One
+    period can contain more than one back-to-back workout. The ring often records no heart rate during exercise."""
     start, end = _range(start_date, end_date)
-    payload = json.loads(_rows("workout", oura.by_day("workout", start, end)))
-    day_start = datetime.combine(start, datetime.min.time()).astimezone()
-    day_end = datetime.combine(end + timedelta(days=1), datetime.min.time()).astimezone()
-    payload["heart_rate_workout_periods"] = _workout_periods(_heart_rate_samples(day_start, day_end))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        workouts = pool.submit(oura.by_day, "workout", start, end)
+        activity = pool.submit(oura.by_day, "daily_activity", start, end)
+    payload = json.loads(_rows("workout", workouts.result()))
+    payload["active_periods"] = _active_periods(activity.result())
     return _json(payload)
 
 
