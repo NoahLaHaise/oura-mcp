@@ -4,3 +4,4 @@
 Python/__pycache__/
 __pycache__/
 .oura_auth_state
+.oura_tokens.lock

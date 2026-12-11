@@ -9,3 +9,15 @@ dependencies = [
     "mcp[cli]>=1.30.0,<2",
     "python-dotenv>=1.0",
 ]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["Python"]
+testpaths = ["tests"]
+addopts = "-m 'not live'"
+filterwarnings = ["ignore:Using `httpx` with `starlette.testclient`"]
+markers = ["live: calls the real Oura API with your tokens (run with: uv run pytest -m live)"]

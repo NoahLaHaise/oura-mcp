@@ -43,7 +43,7 @@ Requires Python 3.11+ and [uv](https://github.com/astral-sh/uv).
    uv run python Python/oura_auth.py
    ```
    Approve access and the server's `/callback` finishes the login ("Oura authorized"). The callback only accepts a login started on the server by this script, so it cannot be used to link another account.
-   Tokens are stored in `.oura_tokens.json` (git-ignored) and refreshed automatically. Run it again whenever new scopes are added.
+   Tokens are stored in `.oura_tokens.json` (git-ignored) and refreshed automatically when they expire (every 30 days). Run it again whenever new scopes are added.
 
    Oura's authorization codes expire within about a minute, so the manual fallback (`localhost` redirect URI, then `uv run python Python/oura_auth.py '<redirected URL>'`) only works if you are quick.
 
@@ -74,6 +74,56 @@ Restart=on-failure
 [Install]
 WantedBy=multi-user.target
 ```
+
+## Token renewal
+
+Oura refresh tokens are single use, and the server only refreshes when a tool is called. A weekly systemd timer
+refreshes the pair regardless, so a quiet month can't let the login lapse:
+
+```bash
+uv run python Python/oura_auth.py --refresh   # what the timer runs
+```
+
+`/etc/systemd/system/oura-token-refresh.service`:
+```ini
+[Unit]
+Description=Refresh the Oura MCP OAuth token
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=nlahaise
+WorkingDirectory=/home/nlahaise/Code/oura-mcp
+ExecStart=/home/nlahaise/.local/bin/uv run python Python/oura_auth.py --refresh
+```
+
+`/etc/systemd/system/oura-token-refresh.timer`:
+```ini
+[Unit]
+Description=Weekly Oura MCP token refresh
+
+[Timer]
+OnCalendar=weekly
+Persistent=true
+RandomizedDelaySec=1h
+
+[Install]
+WantedBy=timers.target
+```
+
+Enable with `sudo systemctl enable --now oura-token-refresh.timer`; check with `journalctl -u oura-token-refresh`.
+The server and the timer share a file lock, so they never spend the same refresh token twice. If a refresh fails,
+the journal says so: log in again with `oura_auth.py`.
+
+## Tests
+
+```bash
+uv run pytest            # offline: fake Oura API, never touches your tokens (~2s)
+uv run pytest -m live    # read-only calls to the real Oura API with your tokens
+```
+
+The live tests catch Oura changing endpoints, scopes or response shapes.
 
 ## Claude.ai Connector
 

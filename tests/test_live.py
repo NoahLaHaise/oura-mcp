@@ -1,0 +1,68 @@
+"""Read-only checks against the real Oura API, using the tokens in .oura_tokens.json.
+
+Skipped by default. Run with:  uv run pytest -m live
+They catch Oura changing endpoints, scopes or response shapes. They may refresh the token pair, which is the
+same thing the server does on its own.
+"""
+
+import pytest
+from dotenv import dotenv_values
+
+import OuraMCPServer as server
+from oura_client import ROOT, TOKEN_FILE, OuraClient
+
+pytestmark = pytest.mark.live
+
+DAILY_TOOLS = [
+    "get_daily_sleep",
+    "get_sleep",
+    "get_readiness",
+    "get_activity",
+    "get_workouts",
+    "get_sessions",
+    "get_stress",
+    "get_resilience",
+    "get_spo2",
+    "get_cardiovascular_age",
+    "get_vo2_max",
+    "get_tags",
+    "get_bedtime_guidance",
+]
+
+
+@pytest.fixture(scope="module")
+def real_client():
+    if not TOKEN_FILE.exists():
+        pytest.skip("not logged in; run Python/oura_auth.py first")
+    values = dotenv_values(ROOT / ".env")
+    patch = pytest.MonkeyPatch()
+    # conftest sets fake upper-case credentials; put the real ones in their place for this module.
+    for key in ("oura_client_id", "oura_client_secret", "oura_redirect_uri"):
+        patch.setenv(key.upper(), values[key])
+    yield OuraClient()
+    patch.undo()
+
+
+@pytest.fixture(autouse=True)
+def use_real_oura(real_client, monkeypatch):
+    monkeypatch.setattr(server, "oura", real_client)
+
+
+def test_personal_info():
+    assert "id" in server.get_personal_info()
+
+
+@pytest.mark.parametrize("tool", DAILY_TOOLS)
+def test_daily_tool_returns_rows_for_the_requested_days(tool):
+    rows = getattr(server, tool)(start_date=None, end_date=None)
+    assert isinstance(rows, list)
+    assert all("day" in row for row in rows)
+
+
+def test_daily_overview_has_no_failing_sources():
+    rows = server.get_daily_overview()
+    assert rows and not any("errors" in row for row in rows)
+
+
+def test_heart_rate():
+    assert server.get_heart_rate()["sample_count"] > 0

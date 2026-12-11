@@ -1,13 +1,15 @@
 """Oura API v2 client with OAuth2 token storage and automatic refresh."""
 
+import fcntl
 import json
 import os
 import secrets
 import threading
 import time
+from contextlib import contextmanager
 from datetime import date, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 from urllib.parse import parse_qs, urlencode
 
 import httpx
@@ -36,23 +38,29 @@ class OuraAuthError(RuntimeError):
 
 
 class OuraClient:
-    def __init__(self, token_file: Path = TOKEN_FILE):
+    def __init__(
+        self,
+        token_file: Path = TOKEN_FILE,
+        state_file: Path = STATE_FILE,
+        transport: httpx.BaseTransport | None = None,
+    ):
         self.client_id = env("oura_client_id")
         self.client_secret = env("oura_client_secret")
         self.redirect_uri = env("oura_redirect_uri", DEFAULT_REDIRECT_URI)
         if not self.client_id or not self.client_secret:
             raise OuraAuthError("oura_client_id and oura_client_secret must be set in .env")
         self.token_file = token_file
+        self.state_file = state_file
         self._lock = threading.Lock()
-        self._http = httpx.Client(timeout=30)
+        self._http = httpx.Client(timeout=30, transport=transport)
 
     # ---- OAuth -------------------------------------------------------------
 
     def begin_authorization(self) -> str:
         """Create a one-time state, save it on disk, and return the URL the user opens to approve access."""
         state = secrets.token_urlsafe(16)
-        STATE_FILE.write_text(state)
-        STATE_FILE.chmod(0o600)
+        self.state_file.write_text(state)
+        self.state_file.chmod(0o600)
         params = {
             "response_type": "code",
             "client_id": self.client_id,
@@ -70,12 +78,12 @@ class OuraClient:
         params = parse_qs(query)
         if "error" in params:
             raise OuraAuthError(f"Authorization failed: {params['error'][0]}")
-        expected = STATE_FILE.read_text().strip() if STATE_FILE.exists() else None
+        expected = self.state_file.read_text().strip() if self.state_file.exists() else None
         if not expected or not secrets.compare_digest(params.get("state", [""])[0], expected):
             raise OuraAuthError("Unknown or expired login. Start again with `uv run python Python/oura_auth.py`.")
         if "code" not in params:
             raise OuraAuthError("No authorization code in the redirect.")
-        STATE_FILE.unlink()
+        self.state_file.unlink()
         self._request_token(
             {"grant_type": "authorization_code", "code": params["code"][0], "redirect_uri": self.redirect_uri}
         )
@@ -103,24 +111,47 @@ class OuraClient:
         tmp.chmod(0o600)
         tmp.replace(self.token_file)
 
-    def _access_token(self, force_refresh: bool = False) -> str:
-        with self._lock:
+    @contextmanager
+    def _token_lock(self) -> Iterator[None]:
+        """Serialize token refreshes across threads and processes (the server and the renewal timer).
+
+        Oura refresh tokens are single use, so two concurrent refreshes would leave one holding a dead token."""
+        with self._lock, open(self.token_file.with_suffix(".lock"), "w") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+
+    def _refresh(self, tokens: dict[str, Any]) -> dict[str, Any]:
+        return self._request_token({"grant_type": "refresh_token", "refresh_token": tokens["refresh_token"]})
+
+    def _access_token(self, rejected: str | None = None) -> str:
+        """Return a valid access token, refreshing if it has expired or if the API rejected `rejected`."""
+        with self._token_lock():
             tokens = self._load_tokens()
-            if force_refresh or time.time() >= tokens.get("expires_at", 0):
-                # Oura refresh tokens are single use; the new pair is saved immediately.
-                tokens = self._request_token({"grant_type": "refresh_token", "refresh_token": tokens["refresh_token"]})
+            expired = time.time() >= tokens.get("expires_at", 0)
+            # If another process already refreshed, the token on disk differs from the rejected one: use it.
+            if expired or (rejected is not None and tokens["access_token"] == rejected):
+                tokens = self._refresh(tokens)
             return tokens["access_token"]
+
+    def refresh(self) -> float:
+        """Refresh the token pair now, keeping the refresh token in use. Returns the new expiry timestamp."""
+        with self._token_lock():
+            return self._refresh(self._load_tokens())["expires_at"]
 
     # ---- API ---------------------------------------------------------------
 
     def get(self, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         url = f"{API_BASE}/{path}"
         params = {k: v for k, v in (params or {}).items() if v is not None}
-        response = self._http.get(url, params=params, headers={"Authorization": f"Bearer {self._access_token()}"})
+        token = self._access_token()
+        response = self._http.get(url, params=params, headers={"Authorization": f"Bearer {token}"})
         # Refresh only for an expired/revoked token, not a missing scope: refreshing spends the single-use
         # refresh token and cannot add scopes.
         if response.status_code == 401 and "scope" not in response.text:
-            token = self._access_token(force_refresh=True)
+            token = self._access_token(rejected=token)
             response = self._http.get(url, params=params, headers={"Authorization": f"Bearer {token}"})
         if response.status_code >= 400:
             raise RuntimeError(f"Oura API {path} failed ({response.status_code}): {response.text}")
