@@ -7,13 +7,13 @@ A Model Context Protocol (MCP) server that gives Claude your Oura Ring data (sle
 | Tool | Description |
 |------|-------------|
 | `get_tool_guidelines` | Usage guidelines Claude reads before calling any other tool |
-| `get_personal_info` | Age, weight, height, biological sex, email |
-| `get_daily_overview` | One row per day: sleep/readiness/activity scores, steps, calories, stress, resilience, SpO2 |
+| `get_personal_info` | Age, weight, height, biological sex |
+| `get_daily_overview` | One row per day: sleep score and hours, HRV, lowest HR, breathing rate, readiness, temperature, activity score, steps, calories, non-wear time, stress, resilience, SpO2, rest mode |
 | `get_daily_sleep` | Daily sleep score and contributors |
-| `get_sleep` | Detailed sleep periods: stages, efficiency, latency, HR, HRV, breathing (optional 5-min series) |
+| `get_sleep` | Detailed sleep periods: stages, efficiency, latency, HR, HRV, breathing (optional 5-min series). Readiness lives in `get_readiness` |
 | `get_readiness` | Readiness score, temperature deviation and contributors |
 | `get_activity` | Activity score, steps, calories, activity time breakdown (optional 5-min series) |
-| `get_heart_rate` | Heart rate samples between two datetimes, with min/avg/max |
+| `get_heart_rate` | Heart rate between two datetimes: min/max, time-weighted average, per-source averages and fixed time buckets in local time |
 | `get_workouts` | Workouts with type, duration, calories, distance, intensity |
 | `get_sessions` | Meditation/breathing/rest sessions |
 | `get_stress` | Daily high-stress and high-recovery time |
@@ -25,6 +25,10 @@ A Model Context Protocol (MCP) server that gives Claude your Oura Ring data (sle
 | `get_bedtime_guidance` | Recommended bedtime window |
 
 Date ranges are `YYYY-MM-DD`, inclusive, defaulting to the last 7 days.
+
+Every tool returns one compact JSON payload (`{"rows": [...]}` for daily tools) with all times in local time.
+Today's still-accumulating rows carry `"is_partial": true`, and an empty result includes a `note` saying why.
+Bookkeeping fields (ids, algorithm versions, score deltas) are dropped to save tokens.
 
 ## Setup
 

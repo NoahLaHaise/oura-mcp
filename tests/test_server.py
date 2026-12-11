@@ -1,9 +1,10 @@
 """MCP tools, the /callback route and the secret endpoint path in OuraMCPServer."""
 
+import json
 import os
 import subprocess
 import sys
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -20,6 +21,10 @@ INIT = {
     "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}},
 }
 MCP_HEADERS = {"Accept": "application/json, text/event-stream"}
+
+
+def rows(payload: str) -> list:
+    return json.loads(payload)["rows"]
 
 
 @pytest.fixture(autouse=True)
@@ -60,42 +65,157 @@ def test_sample_series_are_dropped_unless_requested(fake):
         "app_sleep_phase_5_min": "4" * 90,
     }
     fake.data["sleep"] = [night]
-    assert server.get_sleep() == [{"day": night["day"], "average_hrv": 50}]
-    assert server.get_sleep(include_samples=True) == [night]
+    assert rows(server.get_sleep()) == [{"day": night["day"], "average_hrv": 50}]
+    assert rows(server.get_sleep(include_samples=True)) == [night]
 
 
-# ---- Tools ---------------------------------------------------------------------
+# ---- Output shape and pruning --------------------------------------------------
+
+
+def test_tools_return_one_compact_json_text_block(fake):
+    import asyncio
+
+    fake.data["daily_stress"] = [{"day": "2026-12-01", "stress_high": 1}, {"day": "2026-12-02", "stress_high": 2}]
+    result = asyncio.run(server.mcp.call_tool("get_stress", {"start_date": "2026-12-01", "end_date": "2026-12-02"}))
+    content = result[0] if isinstance(result, tuple) else result
+    assert len(content) == 1, "one block, not one per row"
+    assert not isinstance(result, tuple) or result[1] is None, "no duplicate structured copy"
+    assert "\n" not in content[0].text and ": " not in content[0].text
+
+
+def test_sleep_drops_readiness_snapshot_and_bookkeeping(fake):
+    fake.data["sleep"] = [
+        {
+            "day": "2026-12-10",
+            "id": "uuid",
+            "ring_id": None,
+            "period": 0,
+            "readiness": {"score": 76, "contributors": {"previous_night": 79}},
+            "readiness_score_delta": 1,
+            "sleep_score_delta": 0,
+            "sleep_algorithm_version": "v2",
+            "sleep_analysis_reason": "foreground_sleep_analysis",
+            "low_battery_alert": False,
+            "total_sleep_duration": 28000,
+        }
+    ]
+    assert rows(server.get_sleep("2026-12-10", "2026-12-10")) == [{"day": "2026-12-10", "total_sleep_duration": 28000}]
+
+
+def test_low_battery_alert_is_kept_when_true(fake):
+    fake.data["sleep"] = [{"day": "2026-12-10", "low_battery_alert": True}]
+    assert rows(server.get_sleep("2026-12-10", "2026-12-10"))[0]["low_battery_alert"] is True
+
+
+def test_daily_timestamp_is_dropped_and_spo2_flattened(fake):
+    fake.data["daily_spo2"] = [
+        {"day": "2026-12-10", "timestamp": "2026-12-10T00:00:00.000Z", "spo2_percentage": {"average": 96.5}}
+    ]
+    assert rows(server.get_spo2("2026-12-10", "2026-12-10")) == [{"day": "2026-12-10", "spo2_avg": 96.5}]
+
+
+def test_personal_info_omits_email_and_id(fake):
+    info = json.loads(server.get_personal_info())
+    assert "email" not in info and "id" not in info
+    assert info["age"] == 30
+
+
+def test_todays_accumulating_rows_are_marked_partial(fake):
+    today, yesterday = date.today(), date.today() - timedelta(days=1)
+    fake.data["daily_stress"] = [{"day": yesterday.isoformat()}, {"day": today.isoformat()}]
+    fake.data["daily_readiness"] = [{"day": today.isoformat(), "score": 80}]
+    stress = rows(server.get_stress(yesterday.isoformat(), today.isoformat()))
+    assert [r.get("is_partial") for r in stress] == [None, True]
+    assert "is_partial" not in rows(server.get_readiness())[0], "readiness is final once you wake up"
+
+
+@pytest.mark.parametrize(
+    "tool, phrase",
+    [("get_vo2_max", "walking test"), ("get_tags", "No tags"), ("get_workouts", "No workouts"), ("get_spo2", "No data")],
+)
+def test_empty_results_explain_why(fake, tool, phrase):
+    fake.data.update({p: [] for p in ("vO2_max", "enhanced_tag", "workout", "daily_spo2")})
+    result = json.loads(getattr(server, tool)())
+    assert result["rows"] == []
+    assert phrase in result["note"]
+
+
+# ---- Daily overview -------------------------------------------------------------
+
+
+def overview_sources(fake, day):
+    fake.data.update(
+        {
+            "daily_sleep": [{"day": day, "score": 80}],
+            "sleep": [
+                {"day": day, "type": "late_nap", "total_sleep_duration": 1800, "average_hrv": 20},
+                {
+                    "day": day,
+                    "type": "long_sleep",
+                    "total_sleep_duration": 27000,
+                    "average_hrv": 48,
+                    "lowest_heart_rate": 52,
+                    "average_breath": 14.5,
+                },
+            ],
+            "daily_readiness": [{"day": day, "score": 75, "temperature_deviation": -0.1}],
+            "daily_activity": [{"day": day, "score": 90, "steps": 8000, "non_wear_time": 16920}],
+            "daily_stress": [{"day": day, "stress_high": 1800, "recovery_high": 3600, "day_summary": "normal"}],
+            "daily_resilience": [{"day": day, "level": "solid"}],
+            "daily_spo2": [{"day": day, "spo2_percentage": {"average": 97.0}}],
+            "rest_mode_period": [],
+        }
+    )
 
 
 def test_daily_overview_merges_sources_by_day(fake):
-    today = date.today().isoformat()
-    fake.data.update(
-        {
-            "daily_sleep": [{"day": today, "score": 80}],
-            "daily_readiness": [{"day": today, "score": 75, "temperature_deviation": -0.1}],
-            "daily_activity": [{"day": today, "score": 90, "steps": 8000}],
-            "daily_stress": [{"day": today, "stress_high": 600, "day_summary": "normal"}],
-            "daily_resilience": [{"day": today, "level": "solid"}],
-            "daily_spo2": [{"day": today, "spo2_percentage": {"average": 97.0}}],
-        }
-    )
-    [row] = server.get_daily_overview()
-    assert row["sleep_score"] == 80
-    assert row["readiness_score"] == 75
-    assert row["steps"] == 8000
-    assert row["stress_summary"] == "normal"
-    assert row["resilience_level"] == "solid"
-    assert row["spo2_average"] == 97.0
+    day = (date.today() - timedelta(days=1)).isoformat()
+    overview_sources(fake, day)
+    [row] = rows(server.get_daily_overview())
+    assert row == {
+        "day": day,
+        "sleep_score": 80,
+        "sleep_hours": 7.5,
+        "hrv_avg": 48,
+        "lowest_hr": 52,
+        "breath_rate": 14.5,
+        "readiness_score": 75,
+        "temperature_deviation": -0.1,
+        "activity_score": 90,
+        "steps": 8000,
+        "active_calories": None,
+        "total_calories": None,
+        "non_wear_hours": 4.7,
+        "stress_high_hours": 0.5,
+        "recovery_high_hours": 1.0,
+        "stress_summary": "normal",
+        "resilience_level": "solid",
+        "spo2_avg": 97.0,
+        "breathing_disturbance_index": None,
+    }
+
+
+def test_daily_overview_marks_today_partial_and_rest_mode_days(fake):
+    today = date.today()
+    overview_sources(fake, today.isoformat())
+    fake.data["rest_mode_period"] = [{"start_day": (today - timedelta(days=40)).isoformat(), "end_day": None}]
+    [row] = rows(server.get_daily_overview())
+    assert row["is_partial"] is True
+    assert row["rest_mode"] is True
+
+
+def test_rest_mode_days_cover_only_the_period(fake):
+    fake.data["rest_mode_period"] = [{"start_day": "2026-12-02", "end_day": "2026-12-03"}]
+    assert server._rest_mode_days(date(2026, 12, 1), date(2026, 12, 5)) == {"2026-12-02", "2026-12-03"}
 
 
 def test_daily_overview_reports_failing_sources_alongside_data(fake):
     today = date.today().isoformat()
-    fake.data.update({p: [] for p in ("daily_readiness", "daily_activity", "daily_stress", "daily_spo2")})
-    fake.data["daily_sleep"] = [{"day": today, "score": 80}]
+    overview_sources(fake, today)
     fake.scope_denied.add("daily_resilience")
-    rows = server.get_daily_overview()
-    assert rows[0]["sleep_score"] == 80
-    assert "scope" in rows[-1]["errors"]["resilience"]
+    result = json.loads(server.get_daily_overview())
+    assert result["rows"][0]["sleep_score"] == 80
+    assert "scope" in result["errors"]["resilience"]
 
 
 def test_daily_overview_raises_when_every_source_fails(fake):
@@ -105,23 +225,65 @@ def test_daily_overview_raises_when_every_source_fails(fake):
         server.get_daily_overview()
 
 
-def test_heart_rate_summarizes_and_thins_samples(fake):
-    fake.data["heartrate"] = [{"bpm": bpm, "timestamp": f"t{i}"} for i, bpm in enumerate(range(50, 150))]
-    result = server.get_heart_rate(max_points=10)
-    assert (result["min_bpm"], result["avg_bpm"], result["max_bpm"]) == (50, 99.5, 149)
-    assert result["sample_count"] == 100
-    assert len(result["samples"]) == 10
+# ---- Heart rate -----------------------------------------------------------------
+
+
+def hr_samples(start, pattern):
+    """pattern: (count, seconds_between, bpm, source) runs, back to back."""
+    out, t = [], start
+    for count, gap, bpm, source in pattern:
+        for _ in range(count):
+            out.append({"timestamp": t.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"), "bpm": bpm, "source": source, "producer_timestamp": 1})
+            t += timedelta(seconds=gap)
+    return out
+
+
+def test_heart_rate_average_is_time_weighted_not_per_sample(fake):
+    start = datetime(2026, 12, 10, 0, 0).astimezone()
+    # One hour resting at 60 bpm (every 5 min), then 10 minutes awake at 100 bpm (every 10 s).
+    fake.data["heartrate"] = hr_samples(start, [(12, 300, 60, "rest"), (60, 10, 100, "awake")])
+    result = json.loads(server.get_heart_rate(start.isoformat(), (start + timedelta(hours=2)).isoformat()))
+    assert result["sample_count"] == 72
+    # A per-sample mean would be ~94.4; weighting by time gives ~65.7.
+    assert 64 < result["avg_bpm_time_weighted"] < 67
+    assert result["by_source"] == {"awake": {"avg": 100.0, "samples": 60}, "rest": {"avg": 60.0, "samples": 12}}
+
+
+def test_heart_rate_buckets_are_fixed_time_windows_in_local_time(fake):
+    start = datetime(2026, 12, 10, 0, 0).astimezone()
+    fake.data["heartrate"] = hr_samples(start, [(12, 300, 60, "rest"), (60, 10, 100, "awake")])
+    result = json.loads(
+        server.get_heart_rate(start.isoformat(), (start + timedelta(hours=2)).isoformat(), bucket_minutes=30)
+    )
+    buckets = result["buckets"]
+    assert [b["start"] for b in buckets] == [(start + timedelta(minutes=m)).isoformat(timespec="minutes") for m in (0, 30, 60)]
+    assert not any(b["start"].endswith("Z") for b in buckets)
+    assert buckets[0] == {"start": buckets[0]["start"], "avg": 60.0, "min": 60, "max": 60, "source": "rest"}
+    assert buckets[-1]["source"] == "awake"
+    assert "producer_timestamp" not in json.dumps(result)
+
+
+def test_heart_rate_default_bucket_size_scales_with_range(fake):
+    fake.data["heartrate"] = []
+    day = json.loads(server.get_heart_rate("2026-12-10T00:00:00", "2026-12-11T00:00:00"))
+    week = json.loads(server.get_heart_rate("2026-12-04T00:00:00", "2026-12-11T00:00:00"))
+    assert day["bucket_minutes"] == 5
+    assert week["bucket_minutes"] == 34
+    assert "not have been worn" in day["note"]
+
+
+def test_heart_rate_rejects_reversed_range():
+    with pytest.raises(ValueError):
+        server.get_heart_rate("2026-12-11T00:00:00", "2026-12-10T00:00:00")
 
 
 def test_heart_rate_sends_timezone_aware_datetimes(fake):
     fake.data["heartrate"] = []
-    result = server.get_heart_rate("2026-12-10T08:00:00", "2026-12-10T09:00:00")
-    assert result["avg_bpm"] is None
+    server.get_heart_rate("2026-12-10T08:00:00", "2026-12-10T09:00:00")
     params = fake.api_requests[-1].url.params
-    assert datetime.fromisoformat(params["start_datetime"]).tzinfo is not None
-    assert datetime.fromisoformat(params["end_datetime"]) - datetime.fromisoformat(
-        params["start_datetime"]
-    ) == timedelta(hours=1)
+    start, end = (datetime.fromisoformat(params[k]) for k in ("start_datetime", "end_datetime"))
+    assert start.tzinfo is not None
+    assert end - start == timedelta(hours=1)
 
 
 def test_every_registered_tool_has_a_description():

@@ -52,7 +52,7 @@ class OuraClient:
         self.token_file = token_file
         self.state_file = state_file
         self._lock = threading.Lock()
-        self._http = httpx.Client(timeout=30, transport=transport)
+        self._http = httpx.Client(timeout=20, transport=transport)
 
     # ---- OAuth -------------------------------------------------------------
 
@@ -147,15 +147,27 @@ class OuraClient:
         url = f"{API_BASE}/{path}"
         params = {k: v for k, v in (params or {}).items() if v is not None}
         token = self._access_token()
-        response = self._http.get(url, params=params, headers={"Authorization": f"Bearer {token}"})
+        response = self._send(url, params, token)
         # Refresh only for an expired/revoked token, not a missing scope: refreshing spends the single-use
         # refresh token and cannot add scopes.
         if response.status_code == 401 and "scope" not in response.text:
             token = self._access_token(rejected=token)
-            response = self._http.get(url, params=params, headers={"Authorization": f"Bearer {token}"})
+            response = self._send(url, params, token)
         if response.status_code >= 400:
             raise RuntimeError(f"Oura API {path} failed ({response.status_code}): {response.text}")
         return response.json()
+
+    def _send(self, url: str, params: dict[str, Any], token: str) -> httpx.Response:
+        """GET once, retrying a single time on a network error, timeout or 5xx (Oura occasionally stalls)."""
+        headers = {"Authorization": f"Bearer {token}"}
+        try:
+            response = self._http.get(url, params=params, headers=headers)
+            if response.status_code < 500:
+                return response
+        except httpx.TransportError:
+            pass
+        time.sleep(1)
+        return self._http.get(url, params=params, headers=headers)
 
     def collection(self, path: str, params: dict[str, Any]) -> list[dict[str, Any]]:
         """Fetch every page of a collection endpoint."""

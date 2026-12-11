@@ -170,3 +170,33 @@ def test_by_day_asks_for_an_extra_day_and_filters_to_the_inclusive_range(authori
 def test_api_errors_include_the_status_and_body(authorized):
     with pytest.raises(RuntimeError, match=r"no_such_endpoint failed \(404\)"):
         authorized.get("no_such_endpoint")
+
+
+@pytest.mark.parametrize("failure", ["timeout", "503"])
+def test_one_transient_failure_is_retried(authorized, fake, monkeypatch, failure):
+    import httpx
+
+    monkeypatch.setattr("oura_client.time.sleep", lambda _: None)
+    real = fake.handler
+    calls = []
+
+    def flaky(request):
+        calls.append(request)
+        if len(calls) == 1:
+            if failure == "timeout":
+                raise httpx.ReadTimeout("stalled", request=request)
+            return httpx.Response(503, text="unavailable")
+        return real(request)
+
+    authorized._http = httpx.Client(transport=httpx.MockTransport(flaky))
+    assert authorized.get("personal_info")["id"] == "user"
+    assert len(calls) == 2
+
+
+def test_persistent_server_errors_surface_after_one_retry(authorized, fake, monkeypatch):
+    import httpx
+
+    monkeypatch.setattr("oura_client.time.sleep", lambda _: None)
+    authorized._http = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(502, text="bad gateway")))
+    with pytest.raises(RuntimeError, match="502"):
+        authorized.get("personal_info")

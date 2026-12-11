@@ -5,6 +5,8 @@ They catch Oura changing endpoints, scopes or response shapes. They may refresh 
 same thing the server does on its own.
 """
 
+import json
+
 import pytest
 from dotenv import dotenv_values
 
@@ -49,20 +51,22 @@ def use_real_oura(real_client, monkeypatch):
 
 
 def test_personal_info():
-    assert "id" in server.get_personal_info()
+    assert "age" in json.loads(server.get_personal_info())
 
 
 @pytest.mark.parametrize("tool", DAILY_TOOLS)
 def test_daily_tool_returns_rows_for_the_requested_days(tool):
-    rows = getattr(server, tool)(start_date=None, end_date=None)
-    assert isinstance(rows, list)
-    assert all("day" in row for row in rows)
+    result = json.loads(getattr(server, tool)(start_date=None, end_date=None))
+    assert all("day" in row for row in result["rows"])
+    assert result["rows"] or result["note"]
 
 
 def test_daily_overview_has_no_failing_sources():
-    rows = server.get_daily_overview()
-    assert rows and not any("errors" in row for row in rows)
+    result = json.loads(server.get_daily_overview())
+    assert result["rows"] and "errors" not in result
+    assert any(row["sleep_hours"] for row in result["rows"])
 
 
 def test_heart_rate():
-    assert server.get_heart_rate()["sample_count"] > 0
+    result = json.loads(server.get_heart_rate())
+    assert result["sample_count"] > 0 and result["buckets"]
