@@ -176,6 +176,8 @@ def test_daily_overview_merges_sources_by_day(fake):
         "day": day,
         "sleep_score": 80,
         "sleep_hours": 7.5,
+        "deep_sleep_hours": None,
+        "rem_sleep_hours": None,
         "hrv_avg": 48,
         "lowest_hr": 52,
         "breath_rate": 14.5,
@@ -290,7 +292,7 @@ def test_every_registered_tool_has_a_description():
     import asyncio
 
     tools = asyncio.run(server.mcp.list_tools())
-    assert len(tools) == 17
+    assert len(tools) == 18
     assert all(t.description for t in tools)
 
 
@@ -327,3 +329,113 @@ def test_server_refuses_to_start_without_a_strong_secret(secret, tmp_path):
     )
     assert result.returncode != 0
     assert "mcp_path_secret" in result.stderr
+
+
+# ---- Trends -----------------------------------------------------------------------
+
+
+def trend_data(fake, end, values, **extra):
+    """One row per day ending at `end`, oldest first. values: {metric_source_field: [..]}."""
+    days = [(end - timedelta(days=len(values["score"]) - 1 - i)).isoformat() for i in range(len(values["score"]))]
+    fake.data.update(
+        {
+            "daily_sleep": [{"day": d, "score": v} for d, v in zip(days, values["score"])],
+            "sleep": [
+                {"day": d, "type": "long_sleep", "total_sleep_duration": 7 * 3600, "average_hrv": h, "lowest_heart_rate": 55}
+                for d, h in zip(days, values.get("hrv", [50] * len(days)))
+            ],
+            "daily_readiness": [{"day": d, "score": 80} for d in days],
+            "daily_activity": [
+                {"day": d, "steps": st, "non_wear_time": nw}
+                for d, st, nw in zip(days, values.get("steps", [5000] * len(days)), values.get("non_wear", [0] * len(days)))
+            ],
+            "daily_stress": [],
+            "daily_resilience": [],
+            "daily_spo2": [],
+            "rest_mode_period": extra.get("rest_mode", []),
+        }
+    )
+    return days
+
+
+def trends(**kwargs):
+    return json.loads(server.get_trends(**kwargs))
+
+
+def test_trends_compare_recent_days_with_the_baseline(fake):
+    end = date.today() - timedelta(days=1)
+    # Two baseline weeks alternating 70/80 (mean 75, sd ~5.2), then a recent week at 85.
+    trend_data(fake, end, {"score": [70, 80] * 7 + [85] * 7})
+    result = trends(metrics=["sleep_score"], weeks=3, end_date=end.isoformat())
+    m = result["metrics"]["sleep_score"]
+    assert (m["recent_avg"], m["baseline_avg"], m["change"]) == (85, 75, 10)
+    assert m["change_pct"] == 13.33
+    assert m["change_in_sd"] == 1.93
+    assert m["assessment"] == "notably higher (better)"
+    assert m["better"] == "higher"
+    assert [w["avg"] for w in m["weekly"]] == [74.29, 75.71, 85]  # 7-day weeks split the 70/80 pattern 4:3
+    assert m["weekly"][-1]["week_end"] == end.isoformat()
+    assert m["min"] == {"day": (end - timedelta(days=20)).isoformat(), "value": 70}
+    assert result["recent"] == {"start": (end - timedelta(days=6)).isoformat(), "end": end.isoformat()}
+
+
+def test_trend_slope_is_per_week(fake):
+    end = date.today() - timedelta(days=1)
+    trend_data(fake, end, {"score": list(range(60, 81))})  # +1 a day
+    assert trends(metrics=["sleep_score"], weeks=3, end_date=end.isoformat())["metrics"]["sleep_score"]["slope_per_week"] == 7
+
+
+def test_lower_is_better_metrics_say_so(fake):
+    end = date.today() - timedelta(days=1)
+    trend_data(fake, end, {"score": [80] * 21, "hrv": [40, 50] * 7 + [70] * 7})
+    hrv = trends(metrics=["hrv_avg"], weeks=3, end_date=end.isoformat())["metrics"]["hrv_avg"]
+    assert hrv["assessment"].endswith("(better)")
+    assert server._label(1.2, "lower") == "notably higher (worse)"
+    assert server._label(-0.3, None) == "slightly lower"
+    assert server._label(0.1, "higher") == "about the same"
+
+
+def test_trends_exclude_rest_mode_low_wear_and_todays_partial_steps(fake):
+    end = date.today()
+    non_wear = [0] * 21
+    non_wear[-3] = 5 * 3600  # ring off 5 hours two days ago
+    steps = [5000] * 20 + [300]  # today, so far
+    days = trend_data(
+        fake,
+        end,
+        {"score": [80] * 21, "steps": steps, "non_wear": non_wear},
+        rest_mode=[{"start_day": (end - timedelta(days=10)).isoformat(), "end_day": (end - timedelta(days=9)).isoformat()}],
+    )
+    result = trends(metrics=["steps", "sleep_score"], weeks=3)
+    assert result["excluded"] == {
+        "rest_mode_days": [days[-11], days[-10]],
+        "low_wear_days_for_activity": [days[-3]],
+        "partial_day_for_accumulating_metrics": days[-1],
+    }
+    assert result["metrics"]["steps"]["days_with_data"] == 21 - 2 - 1 - 1
+    assert result["metrics"]["steps"]["recent_avg"] == 5000, "today's 300 steps must not drag the average down"
+    assert result["metrics"]["sleep_score"]["days_with_data"] == 21 - 2, "sleep is final today; only rest mode is out"
+    looser = trends(metrics=["steps"], weeks=3, low_wear_hours=6)
+    assert looser["excluded"]["low_wear_days_for_activity"] == []
+
+
+def test_trends_default_metrics_and_validation(fake):
+    end = date.today() - timedelta(days=1)
+    trend_data(fake, end, {"score": [80] * 14})
+    assert list(trends(weeks=2, end_date=end.isoformat())["metrics"]) == server.DEFAULT_TREND_METRICS
+    with pytest.raises(ValueError, match="weeks"):
+        server.get_trends(weeks=1)
+    with pytest.raises(ValueError, match="recent_days"):
+        server.get_trends(weeks=2, recent_days=8)
+    with pytest.raises(ValueError, match="Unknown metrics"):
+        server.get_trends(metrics=["vibes"])
+
+
+def test_trends_with_missing_data_say_so(fake):
+    end = date.today() - timedelta(days=1)
+    trend_data(fake, end, {"score": [80] * 14})
+    result = trends(metrics=["spo2_avg", "sleep_score"], weeks=2, recent_days=3, end_date=end.isoformat())
+    assert result["metrics"]["spo2_avg"]["days_with_data"] == 0
+    assert "No data" in result["metrics"]["spo2_avg"]["note"]
+    flat = result["metrics"]["sleep_score"]
+    assert flat["change"] == 0 and flat["change_in_sd"] is None and flat["assessment"] is None

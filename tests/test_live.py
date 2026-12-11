@@ -70,3 +70,10 @@ def test_daily_overview_has_no_failing_sources():
 def test_heart_rate():
     result = json.loads(server.get_heart_rate())
     assert result["sample_count"] > 0 and result["buckets"]
+
+
+def test_trends_over_eight_weeks():
+    result = json.loads(server.get_trends(metrics=list(server.TREND_METRICS)))
+    assert "errors" not in result
+    assert result["metrics"]["sleep_score"]["days_with_data"] > 30
+    assert result["metrics"]["hrv_avg"]["weekly"]

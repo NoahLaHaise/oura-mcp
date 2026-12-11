@@ -3,9 +3,10 @@
 import json
 import logging
 import math
+import statistics
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 from mcp.server.fastmcp import FastMCP
 from starlette.requests import Request
@@ -85,6 +86,8 @@ Oura Tools Guidelines:
 - Scores (sleep, readiness, activity) are 0-100. get_daily_overview reports durations in hours; the detail tools
   report them in seconds. Temperatures are deviations in degrees C from the user's baseline.
 - get_daily_overview is the best starting point; drill into get_sleep, get_readiness, get_heart_rate etc. for detail.
+- For questions over weeks or months (improving? this month vs last?) use get_trends: it computes averages, changes,
+  slopes and weekly averages server-side, so don't pull and average dozens of overview rows yourself.
 - An empty result comes with a "note" explaining why. Per-interval sample series (5-minute heart rate/HRV,
   30-second movement, etc.) are omitted by default; pass include_samples=True only when needed, since they are large.
 """
@@ -184,14 +187,8 @@ def get_personal_info() -> str:
     return _json({k: v for k, v in info.items() if k not in {"id", "email"}})
 
 
-@tool
-def get_daily_overview(start_date: str | None = None, end_date: str | None = None) -> str:
-    """One row per day with the numbers people ask about most: sleep score and hours, HRV, lowest heart rate,
-    breathing rate, readiness score, temperature deviation, activity score, steps, calories, non-wear time,
-    stress, resilience, SpO2 and rest mode.
-
-    Best first call for questions like "how did I sleep this week" or "how am I doing"."""
-    start, end = _range(start_date, end_date)
+def _day_rows(start: date, end: date) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    """One merged row per day from every daily source, fetched in parallel. Shared by the overview and trends."""
     sources: dict[str, Callable[[], Any]] = {
         "sleep_score": lambda: oura.by_day("daily_sleep", start, end),
         "sleep": lambda: oura.by_day("sleep", start, end),
@@ -236,6 +233,8 @@ def get_daily_overview(start_date: str | None = None, end_date: str | None = Non
             "day": day,
             "sleep_score": score.get("score"),
             "sleep_hours": _hours(night.get("total_sleep_duration")),
+            "deep_sleep_hours": _hours(night.get("deep_sleep_duration")),
+            "rem_sleep_hours": _hours(night.get("rem_sleep_duration")),
             "hrv_avg": night.get("average_hrv"),
             "lowest_hr": night.get("lowest_heart_rate"),
             "breath_rate": night.get("average_breath"),
@@ -258,10 +257,189 @@ def get_daily_overview(start_date: str | None = None, end_date: str | None = Non
         if day == today:
             row["is_partial"] = True
         rows.append(row)
+    return rows, errors
 
+
+@tool
+def get_daily_overview(start_date: str | None = None, end_date: str | None = None) -> str:
+    """One row per day with the numbers people ask about most: sleep score and hours (total, deep, REM), HRV,
+    lowest heart rate, breathing rate, readiness score, temperature deviation, activity score, steps, calories,
+    non-wear time, stress, resilience, SpO2 and rest mode.
+
+    Best first call for questions like "how did I sleep this week" or "how am I doing". For longer-term
+    questions ("is my HRV improving?", "this month vs last") use get_trends instead of pulling many rows."""
+    rows, errors = _day_rows(*_range(start_date, end_date))
     payload: dict[str, Any] = {"rows": rows}
     if not rows:
         payload["note"] = DEFAULT_EMPTY_NOTE
+    if errors:
+        payload["errors"] = errors
+    return _json(payload)
+
+
+# Metrics get_trends can analyze, and which direction is better (None: neither is simply better).
+TREND_METRICS: dict[str, str | None] = {
+    "sleep_score": "higher",
+    "sleep_hours": "higher",
+    "deep_sleep_hours": "higher",
+    "rem_sleep_hours": "higher",
+    "hrv_avg": "higher",
+    "lowest_hr": "lower",
+    "breath_rate": None,
+    "readiness_score": "higher",
+    "temperature_deviation": None,
+    "activity_score": "higher",
+    "steps": "higher",
+    "active_calories": "higher",
+    "total_calories": None,
+    "non_wear_hours": None,
+    "stress_high_hours": "lower",
+    "recovery_high_hours": "higher",
+    "spo2_avg": "higher",
+    "breathing_disturbance_index": "lower",
+}
+DEFAULT_TREND_METRICS = ["sleep_score", "sleep_hours", "hrv_avg", "lowest_hr", "readiness_score", "steps"]
+# Still accumulating on today's partial row, so today is left out of their stats.
+ACCUMULATING_METRICS = {
+    "activity_score",
+    "steps",
+    "active_calories",
+    "total_calories",
+    "non_wear_hours",
+    "stress_high_hours",
+    "recovery_high_hours",
+}
+# Undercounted when the ring was off for a good part of the day.
+WEAR_SENSITIVE_METRICS = {"activity_score", "steps", "active_calories", "total_calories"}
+TrendMetric = Literal[tuple(TREND_METRICS)]  # type: ignore[valid-type]
+
+
+def _round(value: float | None) -> float | None:
+    return None if value is None else round(value, 2)
+
+
+def _label(z: float | None, better: str | None) -> str | None:
+    if z is None:
+        return None
+    # Conventional effect-size bands: 0.2 small, 0.5 medium, 0.8 large.
+    if abs(z) < 0.2:
+        return "about the same"
+    size = "slightly" if abs(z) < 0.5 else "moderately" if abs(z) < 0.8 else "notably"
+    direction = "higher" if z > 0 else "lower"
+    verdict = "" if better is None else (" (better)" if direction == better else " (worse)")
+    return f"{size} {direction}{verdict}"
+
+
+def _trend(points: list[tuple[date, float]], end: date, recent_start: date, better: str | None) -> dict[str, Any]:
+    result: dict[str, Any] = {"better": better, "days_with_data": len(points)}
+    if not points:
+        result["note"] = "No data for this metric in the range."
+        return result
+    recent = [v for d, v in points if d >= recent_start]
+    baseline = [v for d, v in points if d < recent_start]
+    recent_avg = statistics.fmean(recent) if recent else None
+    baseline_avg = statistics.fmean(baseline) if baseline else None
+    result["recent_avg"] = _round(recent_avg)
+    result["baseline_avg"] = _round(baseline_avg)
+
+    if recent_avg is not None and baseline_avg is not None and len(baseline) >= 3:
+        change = recent_avg - baseline_avg
+        spread = statistics.stdev(baseline)
+        z = change / spread if spread else None
+        result["change"] = _round(change)
+        result["change_pct"] = _round(100 * change / baseline_avg) if baseline_avg else None
+        result["baseline_sd"] = _round(spread)
+        result["change_in_sd"] = _round(z)
+        result["assessment"] = _label(z, better)
+    else:
+        result["note"] = "Not enough baseline days to compare."
+
+    # Least-squares slope over every day in the range, per week.
+    if len(points) >= 3 and (points[-1][0] - points[0][0]).days >= 7:
+        xs = [(d - points[0][0]).days for d, _ in points]
+        ys = [v for _, v in points]
+        x_mean, y_mean = statistics.fmean(xs), statistics.fmean(ys)
+        denominator = sum((x - x_mean) ** 2 for x in xs)
+        slope = sum((x - x_mean) * (y - y_mean) for x, y in zip(xs, ys)) / denominator
+        result["slope_per_week"] = _round(slope * 7)
+
+    weekly: dict[date, list[float]] = {}
+    for d, v in points:
+        week_end = end - timedelta(days=7 * ((end - d).days // 7))
+        weekly.setdefault(week_end, []).append(v)
+    result["weekly"] = [
+        {"week_end": week_end.isoformat(), "avg": _round(statistics.fmean(values)), "days": len(values)}
+        for week_end, values in sorted(weekly.items())
+    ]
+    low = min(points, key=lambda p: p[1])
+    high = max(points, key=lambda p: p[1])
+    result["min"] = {"day": low[0].isoformat(), "value": low[1]}
+    result["max"] = {"day": high[0].isoformat(), "value": high[1]}
+    return result
+
+
+@tool
+def get_trends(
+    metrics: list[TrendMetric] | None = None,
+    weeks: int = 8,
+    recent_days: int = 7,
+    end_date: str | None = None,
+    low_wear_hours: float = 4,
+) -> str:
+    """Trends for daily metrics over the last `weeks` weeks (2-52) ending end_date (default today), computed here
+    so you don't have to pull and average many rows. Use for "is my HRV improving?", "how was this month vs last?".
+
+    For each metric: recent_avg (the last `recent_days` days) vs baseline_avg (the rest of the range), change,
+    change_pct, change_in_sd (the change in units of the baseline's day-to-day standard deviation: under 0.2 is
+    noise, 0.2/0.5/0.8 are slight/moderate/notable shifts), an assessment, slope_per_week across the whole range, weekly averages
+    (weeks end on end_date) and the min/max days. `better` says whether higher or lower is better.
+
+    metrics defaults to sleep_score, sleep_hours, hrv_avg, lowest_hr, readiness_score and steps. Rest-mode days
+    are excluded, today is excluded for metrics that are still accumulating, and steps/calories/activity score
+    are excluded on days the ring was off for low_wear_hours or more (steps undercount noticeably past ~4 hours);
+    "excluded" lists them."""
+    if not 2 <= weeks <= 52:
+        raise ValueError("weeks must be between 2 and 52")
+    if not 1 <= recent_days <= weeks * 7 // 2:
+        raise ValueError("recent_days must be between 1 and half the range")
+    unknown = set(metrics or []) - set(TREND_METRICS)
+    if unknown:
+        raise ValueError(f"Unknown metrics {sorted(unknown)}; choose from {sorted(TREND_METRICS)}")
+
+    end = date.fromisoformat(end_date) if end_date else date.today()
+    start = end - timedelta(days=weeks * 7 - 1)
+    recent_start = end - timedelta(days=recent_days - 1)
+    rows, errors = _day_rows(start, end)
+
+    rest_mode_days = [r["day"] for r in rows if r.get("rest_mode")]
+    low_wear_days = [r["day"] for r in rows if (r.get("non_wear_hours") or 0) >= low_wear_hours]
+    partial_day = next((r["day"] for r in rows if r.get("is_partial")), None)
+
+    trends = {}
+    for metric in metrics or DEFAULT_TREND_METRICS:
+        points = []
+        for row in rows:
+            value = row.get(metric)
+            if value is None or row.get("rest_mode"):
+                continue
+            if row.get("is_partial") and metric in ACCUMULATING_METRICS:
+                continue
+            if metric in WEAR_SENSITIVE_METRICS and row["day"] in low_wear_days:
+                continue
+            points.append((date.fromisoformat(row["day"]), float(value)))
+        trends[metric] = _trend(points, end, recent_start, TREND_METRICS[metric])
+
+    payload: dict[str, Any] = {
+        "range": {"start": start.isoformat(), "end": end.isoformat()},
+        "recent": {"start": recent_start.isoformat(), "end": end.isoformat()},
+        "baseline": {"start": start.isoformat(), "end": (recent_start - timedelta(days=1)).isoformat()},
+        "excluded": {
+            "rest_mode_days": rest_mode_days,
+            "low_wear_days_for_activity": low_wear_days,
+            "partial_day_for_accumulating_metrics": partial_day,
+        },
+        "metrics": trends,
+    }
     if errors:
         payload["errors"] = errors
     return _json(payload)
