@@ -1,0 +1,5 @@
+.venv
+.env
+.oura_tokens.json
+Python/__pycache__/
+__pycache__/
