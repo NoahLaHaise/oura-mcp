@@ -9,11 +9,17 @@ from mcp.server.fastmcp import FastMCP
 from starlette.requests import Request
 from starlette.responses import PlainTextResponse
 
-from oura_client import OuraAuthError, OuraClient
+from oura_client import OuraAuthError, OuraClient, env
 
 logging.getLogger("httpx").setLevel(logging.WARNING)  # don't log every Oura request URL
 
-mcp = FastMCP("oura", host="0.0.0.0", port=8081)
+# The MCP endpoint lives at /<secret>/mcp so the public URL itself is the credential (Claude.ai connectors
+# can't send a custom auth header). Every other path 404s, except the OAuth /callback.
+MCP_PATH_SECRET = env("mcp_path_secret")
+if not MCP_PATH_SECRET or len(MCP_PATH_SECRET) < 24:
+    raise SystemExit("Set mcp_path_secret in .env (at least 24 random characters).")
+
+mcp = FastMCP("oura", host="0.0.0.0", port=8081, streamable_http_path=f"/{MCP_PATH_SECRET}/mcp")
 oura = OuraClient()
 
 # Large per-interval sample series. Dropped unless include_samples=True to keep responses small.

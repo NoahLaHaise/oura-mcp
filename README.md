@@ -36,6 +36,7 @@ Requires Python 3.11+ and [uv](https://github.com/astral-sh/uv).
    oura_client_id=...
    oura_client_secret=...
    oura_redirect_uri=https://your-tunnel-domain.com/callback
+   mcp_path_secret=...   # python3 -c 'import secrets; print(secrets.token_urlsafe(32))'
    ```
 3. With the server running and reachable at that URL, print a login link and open it in any browser:
    ```bash
@@ -76,4 +77,9 @@ WantedBy=multi-user.target
 
 ## Claude.ai Connector
 
-Add a remote MCP connector in Claude.ai pointing to `https://your-tunnel-domain.com/mcp`. The server has no authentication of its own, so anyone with the URL can read your Oura data. Keep the URL private or put auth in front of it.
+Add a remote MCP connector in Claude.ai pointing to:
+```
+https://your-tunnel-domain.com/<mcp_path_secret>/mcp
+```
+
+Claude.ai connectors can't send a custom auth header, so the secret path is the credential: every other path returns 404 (apart from the OAuth `/callback`). Treat the full URL like a password. To rotate it, change `mcp_path_secret`, restart the service and update the connector.

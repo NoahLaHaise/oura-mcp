@@ -26,7 +26,7 @@ DEFAULT_REDIRECT_URI = "http://localhost:8765/callback"
 load_dotenv(ROOT / ".env")
 
 
-def _env(name: str, default: str | None = None) -> str | None:
+def env(name: str, default: str | None = None) -> str | None:
     """Read an env var by upper- or lower-case name."""
     return os.getenv(name.upper()) or os.getenv(name.lower()) or default
 
@@ -37,9 +37,9 @@ class OuraAuthError(RuntimeError):
 
 class OuraClient:
     def __init__(self, token_file: Path = TOKEN_FILE):
-        self.client_id = _env("oura_client_id")
-        self.client_secret = _env("oura_client_secret")
-        self.redirect_uri = _env("oura_redirect_uri", DEFAULT_REDIRECT_URI)
+        self.client_id = env("oura_client_id")
+        self.client_secret = env("oura_client_secret")
+        self.redirect_uri = env("oura_redirect_uri", DEFAULT_REDIRECT_URI)
         if not self.client_id or not self.client_secret:
             raise OuraAuthError("oura_client_id and oura_client_secret must be set in .env")
         self.token_file = token_file
