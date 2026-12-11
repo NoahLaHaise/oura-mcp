@@ -7,6 +7,7 @@ are already set, and env() checks upper-case names first, so the real .env value
 import json
 import os
 import time
+from datetime import datetime
 from typing import Any
 
 import httpx
@@ -35,6 +36,7 @@ class FakeOura:
         self.valid_refresh: set[str] = set()
         self.token_requests: list[dict[str, str]] = []
         self.api_requests: list[httpx.Request] = []
+        self.heart_rate_windows: list[str] = []
         self.expires_in = 2_592_000
         self._counter = 0
 
@@ -76,9 +78,18 @@ class FakeOura:
             return httpx.Response(200, json={"id": "user", "age": 30})
         if path not in self.data:
             return httpx.Response(404, json={"detail": "Not found"})
+        source = self.data[path]
+        if path == "heartrate":  # the real API returns only samples in [start_datetime, end_datetime)
+            window_start = datetime.fromisoformat(request.url.params["start_datetime"])
+            window_end = datetime.fromisoformat(request.url.params["end_datetime"])
+            source = [
+                s for s in source
+                if window_start <= datetime.fromisoformat(s["timestamp"].replace("Z", "+00:00")) < window_end
+            ]
+        self.heart_rate_windows.append(request.url.params.get("start_datetime")) if path == "heartrate" else None
         start = int(request.url.params.get("next_token", 0))
-        items = self.data[path][start : start + self.page_size]
-        more = start + self.page_size < len(self.data[path])
+        items = source[start : start + self.page_size]
+        more = start + self.page_size < len(source)
         return httpx.Response(200, json={"data": items, "next_token": str(start + self.page_size) if more else None})
 
 

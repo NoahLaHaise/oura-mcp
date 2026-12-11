@@ -15,7 +15,7 @@ A Model Context Protocol (MCP) server that gives Claude your Oura Ring data (sle
 | `get_readiness` | Readiness score, temperature deviation and contributors |
 | `get_activity` | Activity score, steps, calories, activity time breakdown (optional 5-min series) |
 | `get_heart_rate` | Heart rate between two datetimes: min/max, time-weighted average, per-source averages and up to `max_points` (default 96) fixed time buckets in local time. Sleep is labeled `rest` |
-| `get_workouts` | Workouts with type, duration, calories, distance, intensity |
+| `get_workouts` | Oura's workout records, plus `heart_rate_workout_periods`: times Oura labeled heart rate as workout. Oura's API doesn't return workouts imported from Apple Health, so the periods are the only trace of those |
 | `get_sessions` | Meditation/breathing/rest sessions |
 | `get_stress` | Daily high-stress and high-recovery time |
 | `get_resilience` | Daily resilience level and contributors |

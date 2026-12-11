@@ -66,8 +66,9 @@ ACCUMULATING = {"daily_activity", "daily_stress"}
 EMPTY_NOTES = {
     "vO2_max": "Oura returned no VO2 max estimates for this range. Oura only estimates VO2 max after the walking "
     "test in the Oura app.",
-    "workout": "Oura returned no workouts for this range. Only saved workouts appear here (logged, or auto-detected "
-    "and confirmed in the app); heart rate can still be labeled 'workout' for activity that was never saved.",
+    "workout": "Oura returned no workout records for this range. Possible reasons: no workouts were recorded, "
+    "or they were imported from another app such as Apple Health (Oura's API has not returned this user's "
+    "imported workouts). Check heart_rate_workout_periods for times Oura labeled heart rate as workout.",
     "session": "Oura returned no meditation, breathing or rest sessions for this range.",
     "enhanced_tag": "Oura returned no tags for this range. Possible reasons: none were logged, or they haven't synced.",
     "sleep_time": "Oura returned no bedtime guidance for this range. Oura doesn't produce it every day; try a wider "
@@ -545,6 +546,57 @@ def get_activity(start_date: str | None = None, end_date: str | None = None, inc
     return _daily("daily_activity", start_date, end_date, include_samples)
 
 
+# Oura allows up to 30 days per heartrate request but pages through it slowly, so fetch 3-day chunks in parallel.
+HEART_RATE_CHUNK = timedelta(days=3)
+
+
+def _heart_rate_samples(start: datetime, end: datetime) -> list[dict[str, Any]]:
+    """All heart-rate samples between two aware datetimes, oldest first."""
+    chunks = []
+    chunk_start = start
+    while chunk_start < end:
+        chunk_end = min(chunk_start + HEART_RATE_CHUNK, end)
+        chunks.append({"start_datetime": chunk_start.isoformat(), "end_datetime": chunk_end.isoformat()})
+        chunk_start = chunk_end
+    with ThreadPoolExecutor(max_workers=min(8, len(chunks) or 1)) as pool:
+        pages = list(pool.map(lambda params: oura.collection("heartrate", params), chunks))
+    samples = [sample for page in pages for sample in page]
+    samples.sort(key=lambda s: s["timestamp"])
+    return samples
+
+
+WORKOUT_GAP = timedelta(minutes=10)  # workout-labeled samples closer than this belong to the same period
+MIN_WORKOUT_PERIOD = timedelta(minutes=2)
+
+
+def _workout_periods(samples: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Group consecutive heart-rate samples Oura labeled 'workout' into periods."""
+    periods: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
+    for sample in samples:
+        if sample["source"] != "workout":
+            continue
+        when = datetime.fromisoformat(sample["timestamp"].replace("Z", "+00:00")).astimezone()
+        if current and when - current["end"] <= WORKOUT_GAP:
+            current["end"] = when
+            current["bpm"].append(sample["bpm"])
+        else:
+            current = {"start": when, "end": when, "bpm": [sample["bpm"]]}
+            periods.append(current)
+    return [
+        {
+            "day": p["start"].date().isoformat(),
+            "start": p["start"].isoformat(timespec="minutes"),
+            "end": p["end"].isoformat(timespec="minutes"),
+            "minutes": round((p["end"] - p["start"]).total_seconds() / 60),
+            "avg_bpm": round(statistics.fmean(p["bpm"]), 1),
+            "max_bpm": max(p["bpm"]),
+        }
+        for p in periods
+        if p["end"] - p["start"] >= MIN_WORKOUT_PERIOD
+    ]
+
+
 def _bucket_heart_rate(
     samples: list[dict[str, Any]], origin: datetime, bucket: timedelta
 ) -> tuple[list[dict[str, Any]], float | None]:
@@ -592,8 +644,7 @@ def _bucket_heart_rate(
 def get_heart_rate(
     start_datetime: str | None = None, end_datetime: str | None = None, max_points: int = 96
 ) -> str:
-    """Heart rate between two ISO datetimes (local time if no offset). Defaults to the last 24 hours. Range may be
-    at most 30 days.
+    """Heart rate between two ISO datetimes (local time if no offset). Defaults to the last 24 hours.
 
     Returns min/max, a time-weighted average, per-source averages, and the series averaged into at most max_points
     fixed time buckets in local time (bucket width = range / max_points, at least 5 minutes; 96 gives 15-minute
@@ -610,8 +661,7 @@ def get_heart_rate(
         raise ValueError("max_points must be at least 1")
     minutes = max(5, math.ceil((end - start).total_seconds() / 60 / max_points))
 
-    samples = oura.collection("heartrate", {"start_datetime": start.isoformat(), "end_datetime": end.isoformat()})
-    samples.sort(key=lambda s: s["timestamp"])
+    samples = _heart_rate_samples(start, end)
     series, time_weighted = _bucket_heart_rate(samples, start, timedelta(minutes=minutes))
 
     by_source: dict[str, list[int]] = {}
@@ -639,8 +689,20 @@ def get_heart_rate(
 
 @tool
 def get_workouts(start_date: str | None = None, end_date: str | None = None) -> str:
-    """Workouts: activity type, start/end time, calories, distance, intensity and source (manual, autodetected...)."""
-    return _daily("workout", start_date, end_date)
+    """Workouts in two parts:
+
+    rows: Oura's workout records (activity type, start/end time, calories, distance, intensity, source). Oura's API
+    has not returned workouts this user imported from Apple Health, so rows can be empty on days with workouts.
+
+    heart_rate_workout_periods: times Oura labeled heart rate as "workout" (start, end, minutes, average and max
+    bpm), grouped from the heart-rate data. These capture imported workouts too, but are not confirmed workouts:
+    report them as "heart rate Oura labeled as workout", without naming an activity type."""
+    start, end = _range(start_date, end_date)
+    payload = json.loads(_rows("workout", oura.by_day("workout", start, end)))
+    day_start = datetime.combine(start, datetime.min.time()).astimezone()
+    day_end = datetime.combine(end + timedelta(days=1), datetime.min.time()).astimezone()
+    payload["heart_rate_workout_periods"] = _workout_periods(_heart_rate_samples(day_start, day_end))
+    return _json(payload)
 
 
 @tool

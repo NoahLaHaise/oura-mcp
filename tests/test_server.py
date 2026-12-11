@@ -134,13 +134,13 @@ def test_todays_accumulating_rows_are_marked_partial(fake):
     [
         ("get_vo2_max", "walking test"),
         ("get_tags", "none were logged, or they haven't synced"),
-        ("get_workouts", "never saved"),
+        ("get_workouts", "Apple Health"),
         ("get_bedtime_guidance", "doesn't produce it every day"),
         ("get_spo2", "wasn't worn"),
     ],
 )
 def test_empty_results_explain_why(fake, tool, phrase):
-    fake.data.update({p: [] for p in ("vO2_max", "enhanced_tag", "workout", "sleep_time", "daily_spo2")})
+    fake.data.update({p: [] for p in ("vO2_max", "enhanced_tag", "workout", "sleep_time", "daily_spo2", "heartrate")})
     result = json.loads(getattr(server, tool)())
     assert result["rows"] == []
     assert result["note"].startswith("Oura returned no "), "say what was observed before suggesting causes"
@@ -522,3 +522,48 @@ def test_trends_mark_thin_data_as_low_confidence(fake):
     m = trends(metrics=["steps"], weeks=3, end_date=end.isoformat())["metrics"]["steps"]
     assert m["recent_days"] == 4
     assert "Only 4 recent" in m["low_confidence"]
+
+
+
+# ---- Workouts -----------------------------------------------------------------------
+
+
+def test_heart_rate_ranges_are_fetched_in_chunks_without_duplicates(fake):
+    start = datetime(2026, 12, 1, 0, 0).astimezone()
+    fake.data["heartrate"] = hr_samples(start, [(10 * 24 * 12, 300, 60, "rest")])  # 10 days, every 5 minutes
+    result = json.loads(server.get_heart_rate(start.isoformat(), (start + timedelta(days=10)).isoformat()))
+    assert len(fake.heart_rate_windows) == 4  # 3-day chunks
+    assert result["sample_count"] == 10 * 24 * 12
+
+
+def test_workout_periods_group_workout_labeled_heart_rate(fake):
+    start = datetime(2026, 12, 9, 17, 0).astimezone()
+    fake.data["heartrate"] = hr_samples(
+        start,
+        [
+            (6, 300, 70, "awake"),  # 17:00-17:25
+            (60, 10, 95, "workout"),  # 17:30, ten minutes
+            (2, 300, 75, "awake"),
+            (30, 10, 120, "workout"),  # 17:50, five minutes: 10 minutes after the last, a new period
+            (4, 300, 80, "awake"),  # 20 minutes awake: well past the 10-minute grouping gap
+            (3, 20, 100, "workout"),  # a 40-second blip: too short to report
+        ],
+    )
+    fake.data["workout"] = []
+    result = json.loads(server.get_workouts("2026-12-09", "2026-12-09"))
+    periods = result["heart_rate_workout_periods"]
+    assert [(p["start"][11:16], p["minutes"], p["avg_bpm"], p["max_bpm"]) for p in periods] == [
+        ("17:30", 10, 95.0, 95),
+        ("17:50", 5, 120.0, 120),
+    ]
+    assert result["rows"] == []
+    assert "Apple Health" in result["note"] and "heart_rate_workout_periods" in result["note"]
+
+
+def test_workouts_keep_oura_records_alongside_periods(fake):
+    fake.data["workout"] = [{"day": "2026-12-09", "activity": "running", "id": "x", "calories": 300.456}]
+    fake.data["heartrate"] = []
+    result = json.loads(server.get_workouts("2026-12-09", "2026-12-09"))
+    assert result["rows"] == [{"day": "2026-12-09", "activity": "running", "calories": 300.46}]
+    assert result["heart_rate_workout_periods"] == []
+    assert "note" not in result
