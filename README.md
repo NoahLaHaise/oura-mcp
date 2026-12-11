@@ -30,17 +30,21 @@ Date ranges are `YYYY-MM-DD`, inclusive, defaulting to the last 7 days.
 
 Requires Python 3.11+ and [uv](https://github.com/astral-sh/uv).
 
-1. Create an application at the [Oura developer portal](https://cloud.ouraring.com/oauth/applications) and add the redirect URI `http://localhost:8765/callback` (or set `OURA_REDIRECT_URI` to whatever you registered).
+1. Create an application at the [Oura developer portal](https://cloud.ouraring.com/oauth/applications). Oura only allows `http` redirect URIs on `localhost`, so register the server's public https callback, e.g. `https://your-tunnel-domain.com/callback`.
 2. Create `.env`:
    ```
    oura_client_id=...
    oura_client_secret=...
+   oura_redirect_uri=https://your-tunnel-domain.com/callback
    ```
-3. Authorize once (works headless: open the printed URL in any browser and paste back the URL you land on):
+3. With the server running and reachable at that URL, print a login link and open it in any browser:
    ```bash
    uv run python Python/oura_auth.py
    ```
-   Tokens are stored in `.oura_tokens.json` (git-ignored) and refreshed automatically.
+   Approve access and the server's `/callback` finishes the login ("Oura authorized"). The callback only accepts a login started on the server by this script, so it cannot be used to link another account.
+   Tokens are stored in `.oura_tokens.json` (git-ignored) and refreshed automatically. Run it again whenever new scopes are added.
+
+   Oura's authorization codes expire within about a minute, so the manual fallback (`localhost` redirect URI, then `uv run python Python/oura_auth.py '<redirected URL>'`) only works if you are quick.
 
 ## Running
 
@@ -72,4 +76,4 @@ WantedBy=multi-user.target
 
 ## Claude.ai Connector
 
-Add a remote MCP connector in Claude.ai pointing to your tunnel URL. The server has no authentication of its own, so anyone with the URL can read your Oura data. Keep the URL private or put auth in front of it.
+Add a remote MCP connector in Claude.ai pointing to `https://your-tunnel-domain.com/mcp`. The server has no authentication of its own, so anyone with the URL can read your Oura data. Keep the URL private or put auth in front of it.

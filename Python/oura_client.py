@@ -2,23 +2,25 @@
 
 import json
 import os
+import secrets
 import threading
 import time
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode
 
 import httpx
 from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parent.parent
 TOKEN_FILE = ROOT / ".oura_tokens.json"
+STATE_FILE = ROOT / ".oura_auth_state"
 
 AUTHORIZE_URL = "https://cloud.ouraring.com/oauth/authorize"
-TOKEN_URL = "https://api.ouraring.com/oauth/token"
+TOKEN_URL = "https://moi.ouraring.com/oauth/v2/ext/oauth-token"
 API_BASE = "https://api.ouraring.com/v2/usercollection"
-SCOPES = "email personal daily heartrate workout tag session spo2"
+SCOPES = "email personal daily heartrate workout tag session spo2 stress heart_health"
 DEFAULT_REDIRECT_URI = "http://localhost:8765/callback"
 
 load_dotenv(ROOT / ".env")
@@ -46,7 +48,11 @@ class OuraClient:
 
     # ---- OAuth -------------------------------------------------------------
 
-    def authorize_url(self, state: str) -> str:
+    def begin_authorization(self) -> str:
+        """Create a one-time state, save it on disk, and return the URL the user opens to approve access."""
+        state = secrets.token_urlsafe(16)
+        STATE_FILE.write_text(state)
+        STATE_FILE.chmod(0o600)
         params = {
             "response_type": "code",
             "client_id": self.client_id,
@@ -56,8 +62,23 @@ class OuraClient:
         }
         return f"{AUTHORIZE_URL}?{urlencode(params)}"
 
-    def exchange_code(self, code: str) -> None:
-        self._request_token({"grant_type": "authorization_code", "code": code, "redirect_uri": self.redirect_uri})
+    def complete_authorization(self, query: str) -> None:
+        """Validate the redirect's query string against the saved state and exchange its code for tokens.
+
+        Only a state created on this machine by begin_authorization is accepted, so a stranger hitting the
+        public callback cannot link a different Oura account."""
+        params = parse_qs(query)
+        if "error" in params:
+            raise OuraAuthError(f"Authorization failed: {params['error'][0]}")
+        expected = STATE_FILE.read_text().strip() if STATE_FILE.exists() else None
+        if not expected or not secrets.compare_digest(params.get("state", [""])[0], expected):
+            raise OuraAuthError("Unknown or expired login. Start again with `uv run python Python/oura_auth.py`.")
+        if "code" not in params:
+            raise OuraAuthError("No authorization code in the redirect.")
+        STATE_FILE.unlink()
+        self._request_token(
+            {"grant_type": "authorization_code", "code": params["code"][0], "redirect_uri": self.redirect_uri}
+        )
 
     def _request_token(self, data: dict[str, str]) -> dict[str, Any]:
         response = self._http.post(
@@ -96,7 +117,9 @@ class OuraClient:
         url = f"{API_BASE}/{path}"
         params = {k: v for k, v in (params or {}).items() if v is not None}
         response = self._http.get(url, params=params, headers={"Authorization": f"Bearer {self._access_token()}"})
-        if response.status_code == 401:
+        # Refresh only for an expired/revoked token, not a missing scope: refreshing spends the single-use
+        # refresh token and cannot add scopes.
+        if response.status_code == 401 and "scope" not in response.text:
             token = self._access_token(force_refresh=True)
             response = self._http.get(url, params=params, headers={"Authorization": f"Bearer {token}"})
         if response.status_code >= 400:

@@ -3,3 +3,4 @@
 .oura_tokens.json
 Python/__pycache__/
 __pycache__/
+.oura_auth_state

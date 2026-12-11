@@ -3,15 +3,31 @@
 from datetime import date, datetime, timedelta
 from typing import Any
 
-from mcp.server.fastmcp import FastMCP
+import logging
 
-from oura_client import OuraClient
+from mcp.server.fastmcp import FastMCP
+from starlette.requests import Request
+from starlette.responses import PlainTextResponse
+
+from oura_client import OuraAuthError, OuraClient
+
+logging.getLogger("httpx").setLevel(logging.WARNING)  # don't log every Oura request URL
 
 mcp = FastMCP("oura", host="0.0.0.0", port=8081)
 oura = OuraClient()
 
 # Large per-interval sample series. Dropped unless include_samples=True to keep responses small.
-SAMPLE_FIELDS = {"heart_rate", "hrv", "movement_30_sec", "sleep_phase_5_min", "class_5_min", "met", "motion_count"}
+SAMPLE_FIELDS = {
+    "heart_rate",
+    "hrv",
+    "movement_30_sec",
+    "sleep_phase_5_min",
+    "sleep_phase_30_sec",
+    "app_sleep_phase_5_min",
+    "class_5_min",
+    "met",
+    "motion_count",
+}
 
 GUIDELINES = """
 Oura Tools Guidelines:
@@ -44,6 +60,16 @@ def _strip(items: list[dict[str, Any]], include_samples: bool) -> list[dict[str,
 def _daily(path: str, start_date: str | None, end_date: str | None, include_samples: bool = False) -> list[dict]:
     start, end = _range(start_date, end_date)
     return _strip(oura.by_day(path, start, end), include_samples)
+
+
+@mcp.custom_route("/callback", methods=["GET"])
+async def oauth_callback(request: Request) -> PlainTextResponse:
+    """Oura OAuth redirect target. Only completes a login started on this machine with oura_auth.py."""
+    try:
+        oura.complete_authorization(request.url.query)
+    except OuraAuthError as error:
+        return PlainTextResponse(str(error), status_code=400)
+    return PlainTextResponse("Oura authorized. You can close this tab.")
 
 
 @mcp.tool()
