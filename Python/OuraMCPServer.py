@@ -62,16 +62,23 @@ DROP_FIELDS = {
 # Collections whose row for today keeps accumulating until the day ends.
 ACCUMULATING = {"daily_activity", "daily_stress"}
 
+# Empty-result notes say what is known (Oura returned nothing) and list possible reasons, without claiming one.
 EMPTY_NOTES = {
-    "vO2_max": "No VO2 max estimates. Oura only estimates VO2 max after the walking test in the Oura app.",
-    "workout": "No workouts in this range, neither auto-detected nor logged in the Oura app.",
-    "session": "No meditation, breathing or rest sessions in this range.",
-    "enhanced_tag": "No tags logged in the Oura app in this range.",
-    "sleep_time": "No bedtime guidance in this range; Oura needs several recent nights of sleep data.",
-    "daily_cardiovascular_age": "No cardiovascular age estimates in this range.",
-    "daily_resilience": "No resilience levels in this range; Oura needs about two weeks of data first.",
+    "vO2_max": "Oura returned no VO2 max estimates for this range. Oura only estimates VO2 max after the walking "
+    "test in the Oura app.",
+    "workout": "Oura returned no workouts for this range. Only saved workouts appear here (logged, or auto-detected "
+    "and confirmed in the app); heart rate can still be labeled 'workout' for activity that was never saved.",
+    "session": "Oura returned no meditation, breathing or rest sessions for this range.",
+    "enhanced_tag": "Oura returned no tags for this range. Possible reasons: none were logged, or they haven't synced.",
+    "sleep_time": "Oura returned no bedtime guidance for this range. Oura doesn't produce it every day; try a wider "
+    "range.",
+    "daily_cardiovascular_age": "Oura returned no cardiovascular age estimates for this range.",
+    "daily_resilience": "Oura returned no resilience levels for this range. Resilience is computed for completed "
+    "days, so today never has one.",
 }
-DEFAULT_EMPTY_NOTE = "No data in this range. The ring may not have been worn, or the data hasn't synced yet."
+DEFAULT_EMPTY_NOTE = (
+    "Oura returned no data for this range. Possible reasons: the ring wasn't worn, or the data hasn't synced yet."
+)
 
 GUIDELINES = """
 Oura Tools Guidelines:
@@ -80,7 +87,9 @@ Oura Tools Guidelines:
   if omitted, the range is the last 7 days ending today.
 - Rows with "is_partial": true are for today and still accumulating: steps, calories and stress are only the day so
   far, and zeros there mean "nothing yet", not a calm or inactive day. Oura's activity day runs 4am to 4am.
-- A night's sleep (and the readiness it feeds) is labeled with the day the user woke up.
+- A night's sleep (and the readiness it feeds) is labeled with the day the user woke up. Resilience is computed for
+  completed days only, so today has none yet.
+- Heart rate while asleep is labeled source "rest"; there is no "sleep" source.
 - Before calling a day inactive, check non_wear_hours in get_daily_overview: the ring may have been off. Days with
   "rest_mode": true were flagged by the user as illness or recovery; don't read them as a decline.
 - Scores (sleep, readiness, activity) are 0-100. get_daily_overview reports durations in hours; the detail tools
@@ -105,6 +114,17 @@ def _range(start_date: str | None, end_date: str | None, default_days: int = 7) 
     return start, end
 
 
+def _tidy(value: Any) -> Any:
+    """Round floats to 2 places (Oura sends values like 6.160679817199707), recursing into dicts and lists."""
+    if isinstance(value, float):
+        return round(value, 2)
+    if isinstance(value, dict):
+        return {k: _tidy(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_tidy(v) for v in value]
+    return value
+
+
 def _clean(item: dict[str, Any], include_samples: bool = False) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for key, value in item.items():
@@ -113,9 +133,9 @@ def _clean(item: dict[str, Any], include_samples: bool = False) -> dict[str, Any
         if key == "low_battery_alert" and not value:
             continue
         if key == "spo2_percentage":
-            out["spo2_avg"] = (value or {}).get("average")
+            out["spo2_avg"] = _tidy((value or {}).get("average"))
             continue
-        out[key] = value
+        out[key] = _tidy(value)
     return out
 
 
@@ -237,7 +257,7 @@ def _day_rows(start: date, end: date) -> tuple[list[dict[str, Any]], dict[str, s
             "rem_sleep_hours": _hours(night.get("rem_sleep_duration")),
             "hrv_avg": night.get("average_hrv"),
             "lowest_hr": night.get("lowest_heart_rate"),
-            "breath_rate": night.get("average_breath"),
+            "breath_rate": _tidy(night.get("average_breath")),
             "readiness_score": ready.get("score"),
             "temperature_deviation": ready.get("temperature_deviation"),
             "activity_score": act.get("score"),
@@ -249,7 +269,7 @@ def _day_rows(start: date, end: date) -> tuple[list[dict[str, Any]], dict[str, s
             "recovery_high_hours": _hours(stress.get("recovery_high")),
             "stress_summary": stress.get("day_summary"),
             "resilience_level": resil.get("level"),
-            "spo2_avg": (spo2.get("spo2_percentage") or {}).get("average"),
+            "spo2_avg": _tidy((spo2.get("spo2_percentage") or {}).get("average")),
             "breathing_disturbance_index": spo2.get("breathing_disturbance_index"),
         }
         if day in rest_mode:
@@ -330,7 +350,22 @@ def _label(z: float | None, better: str | None) -> str | None:
     return f"{size} {direction}{verdict}"
 
 
-def _trend(points: list[tuple[date, float]], end: date, recent_start: date, better: str | None) -> dict[str, Any]:
+MIN_RECENT_SHARE = 0.7  # of the recent window's days
+MIN_BASELINE_DAYS = 7
+ONE_DAY_SWING = 0.3  # in standard deviations: smaller swings across a band edge aren't worth flagging
+
+
+def _effect(recent: list[float], baseline: list[float]) -> float | None:
+    """Change of the recent mean from the baseline mean, in baseline standard deviations."""
+    if not recent or len(baseline) < 3:
+        return None
+    spread = statistics.stdev(baseline)
+    return (statistics.fmean(recent) - statistics.fmean(baseline)) / spread if spread else None
+
+
+def _trend(
+    points: list[tuple[date, float]], end: date, recent_start: date, better: str | None
+) -> dict[str, Any]:
     result: dict[str, Any] = {"better": better, "days_with_data": len(points)}
     if not points:
         result["note"] = "No data for this metric in the range."
@@ -341,16 +376,45 @@ def _trend(points: list[tuple[date, float]], end: date, recent_start: date, bett
     baseline_avg = statistics.fmean(baseline) if baseline else None
     result["recent_avg"] = _round(recent_avg)
     result["baseline_avg"] = _round(baseline_avg)
+    # Medians resist a single unusual day; if they disagree with the averages, one day is probably driving it.
+    result["recent_median"] = _round(statistics.median(recent)) if recent else None
+    result["baseline_median"] = _round(statistics.median(baseline)) if baseline else None
+    result["recent_days"] = len(recent)
+    result["baseline_days"] = len(baseline)
 
+    z = _effect(recent, baseline)
     if recent_avg is not None and baseline_avg is not None and len(baseline) >= 3:
         change = recent_avg - baseline_avg
-        spread = statistics.stdev(baseline)
-        z = change / spread if spread else None
         result["change"] = _round(change)
         result["change_pct"] = _round(100 * change / baseline_avg) if baseline_avg else None
-        result["baseline_sd"] = _round(spread)
+        result["baseline_sd"] = _round(statistics.stdev(baseline))
         result["change_in_sd"] = _round(z)
         result["assessment"] = _label(z, better)
+        window = (end - recent_start).days + 1
+        if len(recent) < max(3, math.ceil(MIN_RECENT_SHARE * window)) or len(baseline) < MIN_BASELINE_DAYS:
+            result["low_confidence"] = (
+                f"Only {len(recent)} recent and {len(baseline)} baseline days have data; treat the assessment as "
+                "tentative."
+            )
+        # Leave-one-out: find the single day whose removal moves the result most.
+        if z is not None:
+            swings = []
+            for i, (day, value) in enumerate(points):
+                rest = points[:i] + points[i + 1 :]
+                z_without = _effect(
+                    [v for d, v in rest if d >= recent_start], [v for d, v in rest if d < recent_start]
+                )
+                if z_without is not None:
+                    swings.append((abs(z - z_without), day, value, z_without))
+            if swings:
+                swing, day, value, z_without = max(swings)
+                if swing >= ONE_DAY_SWING and _label(z_without, better) != result["assessment"]:
+                    result["driven_by_one_day"] = {
+                        "day": day.isoformat(),
+                        "value": _round(value),
+                        "change_in_sd_without_it": _round(z_without),
+                        "assessment_without_it": _label(z_without, better),
+                    }
     else:
         result["note"] = "Not enough baseline days to compare."
 
@@ -389,10 +453,13 @@ def get_trends(
     """Trends for daily metrics over the last `weeks` weeks (2-52) ending end_date (default today), computed here
     so you don't have to pull and average many rows. Use for "is my HRV improving?", "how was this month vs last?".
 
-    For each metric: recent_avg (the last `recent_days` days) vs baseline_avg (the rest of the range), change,
+    For each metric: recent_avg/median (the last `recent_days` days) vs baseline_avg/median (the rest of the
+    range) with the number of days behind each, change,
     change_pct, change_in_sd (the change in units of the baseline's day-to-day standard deviation: under 0.2 is
     noise, 0.2/0.5/0.8 are slight/moderate/notable shifts), an assessment, slope_per_week across the whole range, weekly averages
     (weeks end on end_date) and the min/max days. `better` says whether higher or lower is better.
+    "driven_by_one_day" appears when removing a single day would change the assessment, and "low_confidence" when
+    under 70% of the recent window or fewer than 7 baseline days have data; mention these caveats when reporting the result.
 
     metrics defaults to sleep_score, sleep_hours, hrv_avg, lowest_hr, readiness_score and steps. Rest-mode days
     are excluded, today is excluded for metrics that are still accumulating, and steps/calories/activity score
@@ -523,21 +590,25 @@ def _bucket_heart_rate(
 
 @tool
 def get_heart_rate(
-    start_datetime: str | None = None, end_datetime: str | None = None, bucket_minutes: int | None = None
+    start_datetime: str | None = None, end_datetime: str | None = None, max_points: int = 96
 ) -> str:
     """Heart rate between two ISO datetimes (local time if no offset). Defaults to the last 24 hours. Range may be
     at most 30 days.
 
-    Returns min/max, a time-weighted average, per-source averages (awake, rest, sleep, workout, session), and the
-    series averaged into fixed time buckets in local time. bucket_minutes defaults to about 300 buckets over the
-    range (at least 5 minutes)."""
+    Returns min/max, a time-weighted average, per-source averages, and the series averaged into at most max_points
+    fixed time buckets in local time (bucket width = range / max_points, at least 5 minutes; 96 gives 15-minute
+    buckets over a day). Sources are awake, rest, workout and session: heart rate while asleep is labeled "rest",
+    so for sleeping heart rate use a range covering the night (bedtime_start to bedtime_end from get_sleep), or
+    get_sleep's average/lowest heart rate."""
     end = datetime.fromisoformat(end_datetime) if end_datetime else datetime.now()
     start = datetime.fromisoformat(start_datetime) if start_datetime else end - timedelta(days=1)
     start = start if start.tzinfo else start.astimezone()
     end = end if end.tzinfo else end.astimezone()
     if start >= end:
         raise ValueError("start_datetime must be before end_datetime")
-    minutes = bucket_minutes or max(5, math.ceil((end - start).total_seconds() / 60 / 300))
+    if max_points < 1:
+        raise ValueError("max_points must be at least 1")
+    minutes = max(5, math.ceil((end - start).total_seconds() / 60 / max_points))
 
     samples = oura.collection("heartrate", {"start_datetime": start.isoformat(), "end_datetime": end.isoformat()})
     samples.sort(key=lambda s: s["timestamp"])

@@ -131,13 +131,34 @@ def test_todays_accumulating_rows_are_marked_partial(fake):
 
 @pytest.mark.parametrize(
     "tool, phrase",
-    [("get_vo2_max", "walking test"), ("get_tags", "No tags"), ("get_workouts", "No workouts"), ("get_spo2", "No data")],
+    [
+        ("get_vo2_max", "walking test"),
+        ("get_tags", "none were logged, or they haven't synced"),
+        ("get_workouts", "never saved"),
+        ("get_bedtime_guidance", "doesn't produce it every day"),
+        ("get_spo2", "wasn't worn"),
+    ],
 )
 def test_empty_results_explain_why(fake, tool, phrase):
-    fake.data.update({p: [] for p in ("vO2_max", "enhanced_tag", "workout", "daily_spo2")})
+    fake.data.update({p: [] for p in ("vO2_max", "enhanced_tag", "workout", "sleep_time", "daily_spo2")})
     result = json.loads(getattr(server, tool)())
     assert result["rows"] == []
+    assert result["note"].startswith("Oura returned no "), "say what was observed before suggesting causes"
     assert phrase in result["note"]
+
+
+def test_floats_are_rounded_everywhere(fake):
+    fake.data["daily_cardiovascular_age"] = [
+        {"day": "2026-12-10", "pulse_wave_velocity": 6.160679817199707, "nested": {"x": [1.23456]}}
+    ]
+    [row] = rows(server.get_cardiovascular_age("2026-12-10", "2026-12-10"))
+    assert row == {"day": "2026-12-10", "pulse_wave_velocity": 6.16, "nested": {"x": [1.23]}}
+
+
+def test_guidelines_cover_sleep_heart_rate_and_resilience():
+    text = server.get_tool_guidelines()
+    assert 'labeled source "rest"' in text
+    assert "today has none yet" in text
 
 
 # ---- Daily overview -------------------------------------------------------------
@@ -255,7 +276,7 @@ def test_heart_rate_buckets_are_fixed_time_windows_in_local_time(fake):
     start = datetime(2026, 12, 10, 0, 0).astimezone()
     fake.data["heartrate"] = hr_samples(start, [(12, 300, 60, "rest"), (60, 10, 100, "awake")])
     result = json.loads(
-        server.get_heart_rate(start.isoformat(), (start + timedelta(hours=2)).isoformat(), bucket_minutes=30)
+        server.get_heart_rate(start.isoformat(), (start + timedelta(hours=2)).isoformat(), max_points=4)
     )
     buckets = result["buckets"]
     assert [b["start"] for b in buckets] == [(start + timedelta(minutes=m)).isoformat(timespec="minutes") for m in (0, 30, 60)]
@@ -265,13 +286,26 @@ def test_heart_rate_buckets_are_fixed_time_windows_in_local_time(fake):
     assert "producer_timestamp" not in json.dumps(result)
 
 
-def test_heart_rate_default_bucket_size_scales_with_range(fake):
+def test_heart_rate_max_points_sets_the_bucket_width(fake):
     fake.data["heartrate"] = []
     day = json.loads(server.get_heart_rate("2026-12-10T00:00:00", "2026-12-11T00:00:00"))
-    week = json.loads(server.get_heart_rate("2026-12-04T00:00:00", "2026-12-11T00:00:00"))
-    assert day["bucket_minutes"] == 5
-    assert week["bucket_minutes"] == 34
+    six_hours = json.loads(server.get_heart_rate("2026-12-10T00:00:00", "2026-12-10T06:00:00", max_points=20))
+    week = json.loads(server.get_heart_rate("2026-12-04T00:00:00", "2026-12-11T00:00:00", max_points=24))
+    short = json.loads(server.get_heart_rate("2026-12-10T00:00:00", "2026-12-10T01:00:00", max_points=500))
+    assert day["bucket_minutes"] == 15  # default 96 points over a day
+    assert six_hours["bucket_minutes"] == 18
+    assert week["bucket_minutes"] == 420
+    assert short["bucket_minutes"] == 5, "never finer than Oura's 5-minute resting cadence"
     assert "not have been worn" in day["note"]
+    with pytest.raises(ValueError):
+        server.get_heart_rate(max_points=0)
+
+
+def test_heart_rate_never_returns_more_than_max_points(fake):
+    start = datetime(2026, 12, 10, 0, 0).astimezone()
+    fake.data["heartrate"] = hr_samples(start, [(288, 300, 60, "rest")])  # a full day at 5-minute spacing
+    result = json.loads(server.get_heart_rate(start.isoformat(), (start + timedelta(days=1)).isoformat(), max_points=24))
+    assert len(result["buckets"]) == 24
 
 
 def test_heart_rate_rejects_reversed_range():
@@ -439,3 +473,52 @@ def test_trends_with_missing_data_say_so(fake):
     assert "No data" in result["metrics"]["spo2_avg"]["note"]
     flat = result["metrics"]["sleep_score"]
     assert flat["change"] == 0 and flat["change_in_sd"] is None and flat["assessment"] is None
+
+
+def test_trends_report_medians_and_day_counts(fake):
+    end = date.today() - timedelta(days=1)
+    trend_data(fake, end, {"score": [70, 80] * 7 + [85] * 7})
+    m = trends(metrics=["sleep_score"], weeks=3, end_date=end.isoformat())["metrics"]["sleep_score"]
+    assert (m["recent_median"], m["baseline_median"]) == (85, 75)
+    assert (m["recent_days"], m["baseline_days"]) == (7, 14)
+    assert "low_confidence" not in m and "driven_by_one_day" not in m
+
+
+def test_trends_flag_a_single_day_that_drives_the_assessment(fake):
+    end = date.today() - timedelta(days=1)
+    # A steady baseline, then a recent week that is normal except for one terrible night.
+    hrv = [48, 52] * 7 + [50, 50, 50, 20, 50, 50, 50]
+    days = trend_data(fake, end, {"score": [80] * 21, "hrv": hrv})
+    m = trends(metrics=["hrv_avg"], weeks=3, end_date=end.isoformat())["metrics"]["hrv_avg"]
+    assert m["assessment"] == "notably lower (worse)"
+    assert m["recent_median"] == 50, "the median shows the typical night was normal"
+    assert m["driven_by_one_day"] == {
+        "day": days[-4],
+        "value": 20,
+        "change_in_sd_without_it": 0.0,
+        "assessment_without_it": "about the same",
+    }
+
+
+def test_trends_do_not_flag_small_swings_across_a_band_edge(fake):
+    end = date.today() - timedelta(days=1)
+    baseline = [40.0, 60.0] * 7
+    recent = [55.0, 55.0, 55.0, 55.0, 56.0, 56.0, 55.1]  # sits just above the 0.5 sd "moderately" edge
+    trend_data(fake, end, {"score": [80] * 21, "hrv": baseline + recent})
+    m = trends(metrics=["hrv_avg"], weeks=3, end_date=end.isoformat())["metrics"]["hrv_avg"]
+
+    # Precondition: dropping one 56 really does cross into "slightly higher"...
+    without = server._effect(recent[:4] + recent[5:], baseline)
+    assert server._label(without, "higher") != m["assessment"]
+    # ...but it moves the result by far less than ONE_DAY_SWING, so it isn't worth a caveat.
+    assert abs(m["change_in_sd"] - without) < server.ONE_DAY_SWING
+    assert "driven_by_one_day" not in m
+
+
+def test_trends_mark_thin_data_as_low_confidence(fake):
+    end = date.today() - timedelta(days=1)
+    non_wear = [0] * 14 + [5 * 3600] * 3 + [0] * 4  # ring off most of three recent days
+    trend_data(fake, end, {"score": [80] * 21, "non_wear": non_wear})
+    m = trends(metrics=["steps"], weeks=3, end_date=end.isoformat())["metrics"]["steps"]
+    assert m["recent_days"] == 4
+    assert "Only 4 recent" in m["low_confidence"]

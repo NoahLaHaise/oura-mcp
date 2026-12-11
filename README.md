@@ -9,12 +9,12 @@ A Model Context Protocol (MCP) server that gives Claude your Oura Ring data (sle
 | `get_tool_guidelines` | Usage guidelines Claude reads before calling any other tool |
 | `get_personal_info` | Age, weight, height, biological sex |
 | `get_daily_overview` | One row per day: sleep score and hours, HRV, lowest HR, breathing rate, readiness, temperature, activity score, steps, calories, non-wear time, stress, resilience, SpO2, rest mode |
-| `get_trends` | Recent vs baseline averages, change (units, %, standard deviations), assessment, weekly slope, weekly averages and min/max for up to 18 daily metrics over 2-52 weeks. Excludes rest-mode days, today's partial activity and low-wear days for activity |
+| `get_trends` | Recent vs baseline averages, change (units, %, standard deviations), assessment, weekly slope, weekly averages, medians and min/max for up to 18 daily metrics over 2-52 weeks. Flags results driven by a single day and thin data. Excludes rest-mode days, today's partial activity and low-wear days for activity |
 | `get_daily_sleep` | Daily sleep score and contributors |
 | `get_sleep` | Detailed sleep periods: stages, efficiency, latency, HR, HRV, breathing (optional 5-min series). Readiness lives in `get_readiness` |
 | `get_readiness` | Readiness score, temperature deviation and contributors |
 | `get_activity` | Activity score, steps, calories, activity time breakdown (optional 5-min series) |
-| `get_heart_rate` | Heart rate between two datetimes: min/max, time-weighted average, per-source averages and fixed time buckets in local time |
+| `get_heart_rate` | Heart rate between two datetimes: min/max, time-weighted average, per-source averages and up to `max_points` (default 96) fixed time buckets in local time. Sleep is labeled `rest` |
 | `get_workouts` | Workouts with type, duration, calories, distance, intensity |
 | `get_sessions` | Meditation/breathing/rest sessions |
 | `get_stress` | Daily high-stress and high-recovery time |
