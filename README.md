@@ -14,7 +14,7 @@ A Model Context Protocol (MCP) server that gives Claude your Oura Ring data (sle
 | `get_sleep` | Detailed sleep periods: stages, efficiency, latency, HR, HRV, breathing (optional 5-min series). Readiness lives in `get_readiness` |
 | `get_readiness` | Readiness score, temperature deviation and contributors |
 | `get_activity` | Activity score, steps, calories, activity time breakdown (optional 5-min series) |
-| `get_heart_rate` | Heart rate between two datetimes: min/max, time-weighted average, per-source averages and up to `max_points` (default 96) fixed time buckets in local time. Sleep is labeled `rest` |
+| `get_heart_rate` | Heart rate between two datetimes: min/max, time-weighted average, per-source averages and up to `max_points` (default 96) fixed time buckets in the ring's current time zone. Sleep is labeled `rest` |
 | `get_workouts` | Oura's workout records, plus `active_periods`: every 20+ minute stretch of sustained medium/high activity from Oura's 5-minute activity record. Oura's API doesn't return workouts imported from Apple Health; they show up as active periods |
 | `get_sessions` | Meditation/breathing/rest sessions |
 | `get_stress` | Daily high-stress and high-recovery time |
@@ -27,8 +27,11 @@ A Model Context Protocol (MCP) server that gives Claude your Oura Ring data (sle
 
 Date ranges are `YYYY-MM-DD`, inclusive, defaulting to the last 7 days.
 
-Every tool returns one compact JSON payload (`{"rows": [...]}` for daily tools) with all times in local time.
-Today's still-accumulating rows carry `"is_partial": true`, and an empty result includes a `note` saying why.
+Every tool returns one compact JSON payload (`{"rows": [...]}` for daily tools). "Today" and naive times follow the
+ring's current time zone (from its latest sleep or activity record), not the server's, and every timestamp carries the
+ring's UTC offset at the time. Today's still-accumulating rows carry `"is_partial": true` (`"activity_partial"` in
+`get_daily_overview`), the overview's `night_status` is `"pending"` until Oura scores today's night, and an empty
+result includes a `note` saying why.
 Bookkeeping fields (ids, algorithm versions, score deltas) are dropped to save tokens.
 
 ## Setup

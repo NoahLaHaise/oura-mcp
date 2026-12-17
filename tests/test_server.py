@@ -31,6 +31,7 @@ def rows(payload: str) -> list:
 def use_fake_oura(authorized, monkeypatch):
     """Point the server's module-level client at the fake API so nothing touches real tokens."""
     monkeypatch.setattr(server, "oura", authorized)
+    monkeypatch.setattr(server, "_tz_cache", None)
 
 
 @pytest.fixture(scope="module")
@@ -215,6 +216,7 @@ def test_daily_overview_merges_sources_by_day(fake):
         "resilience_level": "solid",
         "spo2_avg": 97.0,
         "breathing_disturbance_index": None,
+        "night_status": "final",
     }
 
 
@@ -223,8 +225,40 @@ def test_daily_overview_marks_today_partial_and_rest_mode_days(fake):
     overview_sources(fake, today.isoformat())
     fake.data["rest_mode_period"] = [{"start_day": (today - timedelta(days=40)).isoformat(), "end_day": None}]
     [row] = rows(server.get_daily_overview())
-    assert row["is_partial"] is True
+    assert row["activity_partial"] is True and "is_partial" not in row
+    assert row["night_status"] == "final", "today's night is done once Oura has scored it"
     assert row["rest_mode"] is True
+
+
+def test_an_unscored_night_today_is_pending_not_final(fake):
+    today, yesterday = date.today(), date.today() - timedelta(days=1)
+    fake.data.update(
+        {
+            "daily_sleep": [{"day": yesterday.isoformat(), "score": 80}],
+            # Mid-night: Oura has synced a 2-hour "sleep" period and nothing is scored yet.
+            "sleep": [
+                {"day": yesterday.isoformat(), "type": "long_sleep", "total_sleep_duration": 27000},
+                {"day": today.isoformat(), "type": "sleep", "total_sleep_duration": 7200, "average_hrv": 69},
+            ],
+            "daily_readiness": [],
+            "daily_activity": [{"day": today.isoformat(), "steps": 40}],
+            "daily_stress": [],
+            "daily_resilience": [],
+            "daily_spo2": [],
+            "rest_mode_period": [],
+        }
+    )
+    past, now = rows(server.get_daily_overview())
+    assert past["night_status"] == "final"
+    assert (now["night_status"], now["sleep_hours"], now["sleep_score"]) == ("pending", 2.0, None)
+    assert now["activity_partial"] is True
+
+
+def test_night_status_for_past_days_without_a_score(fake):
+    assert server._night_status("2026-12-10", "2026-12-17", {}, [{"type": "long_sleep"}]) == "final"
+    assert server._night_status("2026-12-10", "2026-12-17", {}, []) is None
+    assert server._night_status("2026-12-17", "2026-12-17", {}, []) == "pending", "nothing synced yet"
+    assert server._night_status("2026-12-17", "2026-12-17", {"score": 70}, []) == "final"
 
 
 def test_rest_mode_days_cover_only_the_period(fake):
@@ -445,12 +479,25 @@ def test_trends_exclude_rest_mode_low_wear_and_todays_partial_steps(fake):
         "rest_mode_days": [days[-11], days[-10]],
         "low_wear_days_for_activity": [days[-3]],
         "partial_day_for_accumulating_metrics": days[-1],
+        "pending_night_for_sleep_metrics": None,
     }
     assert result["metrics"]["steps"]["days_with_data"] == 21 - 2 - 1 - 1
     assert result["metrics"]["steps"]["recent_avg"] == 5000, "today's 300 steps must not drag the average down"
     assert result["metrics"]["sleep_score"]["days_with_data"] == 21 - 2, "sleep is final today; only rest mode is out"
     looser = trends(metrics=["steps"], weeks=3, low_wear_hours=6)
     assert looser["excluded"]["low_wear_days_for_activity"] == []
+
+
+def test_trends_leave_out_a_pending_night_from_sleep_metrics(fake):
+    end = date.today()
+    days = trend_data(fake, end, {"score": [80] * 20 + [None], "hrv": [50] * 20 + [10]})
+    # Today's night is still in progress: a short partial period, no score.
+    fake.data["daily_sleep"] = [r for r in fake.data["daily_sleep"] if r["day"] != days[-1]]
+    result = trends(metrics=["hrv_avg", "steps"], weeks=3)
+    assert result["excluded"]["pending_night_for_sleep_metrics"] == days[-1]
+    hrv = result["metrics"]["hrv_avg"]
+    assert hrv["days_with_data"] == 20 and hrv["recent_avg"] == 50, "the partial night's 10 ms must not count"
+    assert "driven_by_one_day" not in hrv
 
 
 def test_trends_default_metrics_and_validation(fake):
@@ -580,3 +627,42 @@ def test_workouts_keep_oura_records_alongside_periods(fake):
     assert result["rows"] == [{"day": "2026-12-09", "activity": "running", "calories": 300.46}]
     assert result["active_periods"] == []
     assert "note" not in result
+
+
+# ---- Time zone ----------------------------------------------------------------------
+
+
+def test_user_time_zone_comes_from_the_newest_ring_timestamp(fake):
+    fake.data["sleep"] = [
+        {"day": "2026-12-12", "bedtime_end": "2026-12-12T07:00:00-05:00"},
+        {"day": "2026-12-14", "bedtime_end": "2026-12-14T07:00:00-08:00"},  # flew west
+    ]
+    fake.data["daily_activity"] = [{"day": "2026-12-13", "timestamp": "2026-12-13T04:00:00-05:00"}]
+    tz = server._user_tz()
+    assert tz.utcoffset(None) == timedelta(hours=-8)
+    assert server._today() == datetime.now(tz).date()
+    calls = len(fake.api_requests)
+    server._user_tz()
+    assert len(fake.api_requests) == calls, "cached"
+
+
+def test_user_time_zone_falls_back_to_the_server_zone(fake):
+    assert server._user_tz().utcoffset(datetime.now()) == datetime.now().astimezone().utcoffset()
+    assert server._tz_cache is None, "a fallback isn't cached, so the next call tries again"
+
+
+def test_active_periods_keep_the_rings_offset(fake):
+    day_start = "2026-12-14T04:00:00+09:30"  # not the server's zone
+    classes = "2" * 10 + "4" * 6
+    fake.data.update({"workout": [], "daily_activity": [{"day": "2026-12-14", "timestamp": day_start, "class_5_min": classes}]})
+    [period] = json.loads(server.get_workouts("2026-12-14", "2026-12-14"))["active_periods"]
+    assert (period["start"], period["end"]) == ("2026-12-14T04:50+09:30", "2026-12-14T05:20+09:30")
+
+
+def test_heart_rate_uses_the_rings_time_zone(fake):
+    fake.data["sleep"] = [{"day": "2026-12-14", "bedtime_end": "2026-12-14T07:00:00+09:30"}]
+    start = datetime(2026, 12, 14, 0, 0, tzinfo=timezone(timedelta(hours=9, minutes=30)))
+    fake.data["heartrate"] = hr_samples(start, [(12, 300, 60, "rest")])
+    result = json.loads(server.get_heart_rate("2026-12-14T00:00:00", "2026-12-14T01:00:00", max_points=2))
+    assert result["start"] == "2026-12-14T00:00+09:30", "a naive time is the user's local time"
+    assert [b["start"] for b in result["buckets"]] == ["2026-12-14T00:00+09:30", "2026-12-14T00:30+09:30"]

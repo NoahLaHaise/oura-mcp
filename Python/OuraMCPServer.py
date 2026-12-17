@@ -4,8 +4,9 @@ import json
 import logging
 import math
 import statistics
+import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone, tzinfo
 from typing import Any, Callable, Literal
 
 from mcp.server.fastmcp import FastMCP
@@ -84,10 +85,16 @@ DEFAULT_EMPTY_NOTE = (
 GUIDELINES = """
 Oura Tools Guidelines:
 - All data comes live from the user's Oura Ring via the Oura API v2. It is the single source of truth; do not guess values.
-- Dates are YYYY-MM-DD in the user's local time and every timestamp returned is local time. Ranges are inclusive;
-  if omitted, the range is the last 7 days ending today.
-- Rows with "is_partial": true are for today and still accumulating: steps, calories and stress are only the day so
-  far, and zeros there mean "nothing yet", not a calm or inactive day. Oura's activity day runs 4am to 4am.
+- Dates are YYYY-MM-DD in the user's current time zone, which the server takes from the ring's latest data, so
+  "today" follows the user when they travel. Every timestamp carries the UTC offset the ring was in at that time;
+  after travel, offsets differ between days, and a change of offset between nights is a sign of travel. Ranges are
+  inclusive; if omitted, the range is the last 7 days ending today.
+- Rows with "is_partial": true (or "activity_partial": true in get_daily_overview) are for today and still
+  accumulating: steps, calories and stress are only the day so far, and zeros there mean "nothing yet", not a calm
+  or inactive day. Oura's activity day runs 4am to 4am.
+- In get_daily_overview, "night_status" says whether the night is done: "final" once Oura has scored it, "pending"
+  while today's night is unscored (the user may still be asleep, or the ring hasn't synced). Sleep hours, HRV and
+  lowest heart rate on a pending night cover only part of it: don't report them as the night's result.
 - A night's sleep (and the readiness it feeds) is labeled with the day the user woke up. Resilience is computed for
   completed days only, so today has none yet.
 - Heart rate while asleep is labeled source "rest"; there is no "sleep" source.
@@ -107,8 +114,50 @@ def _json(payload: Any) -> str:
     return json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
 
 
+TZ_CACHE_SECONDS = 1800
+_tz_cache: tuple[float, tzinfo] | None = None
+
+
+def _parse_time(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return parsed if parsed.tzinfo else None
+
+
+def _user_tz() -> tzinfo:
+    """The ring's current UTC offset, from the newest sleep or activity timestamp Oura has.
+
+    The server's own clock can be in a different zone from the user (and the user travels), so "today" and
+    timestamps follow the ring. Falls back to the server's zone if Oura has nothing recent."""
+    global _tz_cache
+    if _tz_cache and time.monotonic() - _tz_cache[0] < TZ_CACHE_SECONDS:
+        return _tz_cache[1]
+    today_utc = datetime.now(timezone.utc).date()
+    params = {"start_date": (today_utc - timedelta(days=2)).isoformat(), "end_date": (today_utc + timedelta(days=1)).isoformat()}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        sleep = pool.submit(oura.collection, "sleep", params)
+        activity = pool.submit(oura.collection, "daily_activity", params)
+    stamps: list[datetime] = []
+    for future, field in ((sleep, "bedtime_end"), (activity, "timestamp")):
+        try:
+            stamps += [t for item in future.result() if (t := _parse_time(item.get(field)))]
+        except Exception:
+            continue
+    if not stamps:
+        return datetime.now().astimezone().tzinfo  # type: ignore[return-value]
+    tz = max(stamps).tzinfo
+    assert tz is not None
+    _tz_cache = (time.monotonic(), tz)
+    return tz
+
+
+def _today() -> date:
+    return datetime.now(_user_tz()).date()
+
+
 def _range(start_date: str | None, end_date: str | None, default_days: int = 7) -> tuple[date, date]:
-    end = date.fromisoformat(end_date) if end_date else date.today()
+    end = date.fromisoformat(end_date) if end_date else _today()
     start = date.fromisoformat(start_date) if start_date else end - timedelta(days=default_days - 1)
     if start > end:
         raise ValueError("start_date must be on or before end_date")
@@ -141,7 +190,7 @@ def _clean(item: dict[str, Any], include_samples: bool = False) -> dict[str, Any
 
 
 def _rows(path: str, items: list[dict[str, Any]], include_samples: bool = False) -> str:
-    today = date.today().isoformat()
+    today = _today().isoformat() if path in ACCUMULATING else None
     rows = []
     for item in items:
         row = _clean(item, include_samples)
@@ -177,7 +226,7 @@ def _rest_mode_days(start: date, end: date) -> set[str]:
     days = set()
     for period in periods:
         first = date.fromisoformat(period["start_day"])
-        last = date.fromisoformat(period["end_day"]) if period.get("end_day") else date.today()
+        last = date.fromisoformat(period["end_day"]) if period.get("end_day") else _today()
         day = max(first, start)
         while day <= min(last, end):
             days.add(day.isoformat())
@@ -206,6 +255,17 @@ def get_personal_info() -> str:
     """The user's Oura profile: age, weight (kg), height (m) and biological sex."""
     info = oura.get("personal_info")
     return _json({k: v for k, v in info.items() if k not in {"id", "email"}})
+
+
+def _night_status(day: str, today: str, score: dict[str, Any], periods: list[dict[str, Any]]) -> str | None:
+    """"final" once Oura has scored the night; today's unscored night is "pending" (still asleep, or not yet
+    synced and processed: Oura stores an unfinished night as type "sleep" and only scores it once it is done).
+    An unscored night on an earlier day is over, so it is final too."""
+    if score.get("score") is not None:
+        return "final"
+    if day == today:
+        return "pending"
+    return "final" if periods else None
 
 
 def _day_rows(start: date, end: date) -> tuple[list[dict[str, Any]], dict[str, str]]:
@@ -243,7 +303,7 @@ def _day_rows(start: date, end: date) -> tuple[list[dict[str, Any]], dict[str, s
             days.setdefault(item["day"], {})[name] = item
     rest_mode = results.get("rest_mode", set())
 
-    today = date.today().isoformat()
+    today = _today().isoformat()
     rows = []
     for day in sorted(days):
         d = days[day]
@@ -273,10 +333,11 @@ def _day_rows(start: date, end: date) -> tuple[list[dict[str, Any]], dict[str, s
             "spo2_avg": _tidy((spo2.get("spo2_percentage") or {}).get("average")),
             "breathing_disturbance_index": spo2.get("breathing_disturbance_index"),
         }
+        row["night_status"] = _night_status(day, today, score, sleep_periods.get(day, []))
         if day in rest_mode:
             row["rest_mode"] = True
         if day == today:
-            row["is_partial"] = True
+            row["activity_partial"] = True
         rows.append(row)
     return rows, errors
 
@@ -286,6 +347,9 @@ def get_daily_overview(start_date: str | None = None, end_date: str | None = Non
     """One row per day with the numbers people ask about most: sleep score and hours (total, deep, REM), HRV,
     lowest heart rate, breathing rate, readiness score, temperature deviation, activity score, steps, calories,
     non-wear time, stress, resilience, SpO2 and rest mode.
+
+    night_status is "final" once Oura has scored the night and "pending" while today's night is unscored: its
+    sleep numbers are then only part of the night. activity_partial marks today's still-accumulating activity.
 
     Best first call for questions like "how did I sleep this week" or "how am I doing". For longer-term
     questions ("is my HRV improving?", "this month vs last") use get_trends instead of pulling many rows."""
@@ -329,6 +393,20 @@ ACCUMULATING_METRICS = {
     "non_wear_hours",
     "stress_high_hours",
     "recovery_high_hours",
+}
+# Measured over the night, so incomplete while the night is pending.
+NIGHT_METRICS = {
+    "sleep_score",
+    "sleep_hours",
+    "deep_sleep_hours",
+    "rem_sleep_hours",
+    "hrv_avg",
+    "lowest_hr",
+    "breath_rate",
+    "readiness_score",
+    "temperature_deviation",
+    "spo2_avg",
+    "breathing_disturbance_index",
 }
 # Undercounted when the ring was off for a good part of the day.
 WEAR_SENSITIVE_METRICS = {"activity_score", "steps", "active_calories", "total_calories"}
@@ -463,7 +541,8 @@ def get_trends(
     under 70% of the recent window or fewer than 7 baseline days have data; mention these caveats when reporting the result.
 
     metrics defaults to sleep_score, sleep_hours, hrv_avg, lowest_hr, readiness_score and steps. Rest-mode days
-    are excluded, today is excluded for metrics that are still accumulating, and steps/calories/activity score
+    are excluded, today is excluded for metrics that are still accumulating, a night Oura hasn't scored yet is
+    excluded from sleep and readiness metrics, and steps/calories/activity score
     are excluded on days the ring was off for low_wear_hours or more (steps undercount noticeably past ~4 hours);
     "excluded" lists them."""
     if not 2 <= weeks <= 52:
@@ -474,14 +553,15 @@ def get_trends(
     if unknown:
         raise ValueError(f"Unknown metrics {sorted(unknown)}; choose from {sorted(TREND_METRICS)}")
 
-    end = date.fromisoformat(end_date) if end_date else date.today()
+    end = date.fromisoformat(end_date) if end_date else _today()
     start = end - timedelta(days=weeks * 7 - 1)
     recent_start = end - timedelta(days=recent_days - 1)
     rows, errors = _day_rows(start, end)
 
     rest_mode_days = [r["day"] for r in rows if r.get("rest_mode")]
     low_wear_days = [r["day"] for r in rows if (r.get("non_wear_hours") or 0) >= low_wear_hours]
-    partial_day = next((r["day"] for r in rows if r.get("is_partial")), None)
+    partial_day = next((r["day"] for r in rows if r.get("activity_partial")), None)
+    pending_night = next((r["day"] for r in rows if r.get("night_status") == "pending"), None)
 
     trends = {}
     for metric in metrics or DEFAULT_TREND_METRICS:
@@ -490,7 +570,9 @@ def get_trends(
             value = row.get(metric)
             if value is None or row.get("rest_mode"):
                 continue
-            if row.get("is_partial") and metric in ACCUMULATING_METRICS:
+            if row.get("activity_partial") and metric in ACCUMULATING_METRICS:
+                continue
+            if row.get("night_status") == "pending" and metric in NIGHT_METRICS:
                 continue
             if metric in WEAR_SENSITIVE_METRICS and row["day"] in low_wear_days:
                 continue
@@ -505,6 +587,7 @@ def get_trends(
             "rest_mode_days": rest_mode_days,
             "low_wear_days_for_activity": low_wear_days,
             "partial_day_for_accumulating_metrics": partial_day,
+            "pending_night_for_sleep_metrics": pending_night,
         },
         "metrics": trends,
     }
@@ -566,7 +649,7 @@ def _heart_rate_samples(start: datetime, end: datetime) -> list[dict[str, Any]]:
 
 
 def _bucket_heart_rate(
-    samples: list[dict[str, Any]], origin: datetime, bucket: timedelta
+    samples: list[dict[str, Any]], origin: datetime, bucket: timedelta, tz: tzinfo
 ) -> tuple[list[dict[str, Any]], float | None]:
     """Average samples into fixed time buckets and compute a time-weighted mean.
 
@@ -598,7 +681,7 @@ def _bucket_heart_rate(
         sources = [s["source"] for s in group]
         series.append(
             {
-                "start": key.astimezone().isoformat(timespec="minutes"),
+                "start": key.astimezone(tz).isoformat(timespec="minutes"),
                 "avg": round(sum(bpms) / len(bpms), 1),
                 "min": min(bpms),
                 "max": max(bpms),
@@ -612,17 +695,19 @@ def _bucket_heart_rate(
 def get_heart_rate(
     start_datetime: str | None = None, end_datetime: str | None = None, max_points: int = 96
 ) -> str:
-    """Heart rate between two ISO datetimes (local time if no offset). Defaults to the last 24 hours.
+    """Heart rate between two ISO datetimes (the user's current time zone if no offset). Defaults to the last
+    24 hours.
 
     Returns min/max, a time-weighted average, per-source averages, and the series averaged into at most max_points
-    fixed time buckets in local time (bucket width = range / max_points, at least 5 minutes; 96 gives 15-minute
+    fixed time buckets in the user's current time zone (bucket width = range / max_points, at least 5 minutes; 96 gives 15-minute
     buckets over a day). Sources are awake, rest, workout and session: heart rate while asleep is labeled "rest",
     so for sleeping heart rate use a range covering the night (bedtime_start to bedtime_end from get_sleep), or
     get_sleep's average/lowest heart rate."""
-    end = datetime.fromisoformat(end_datetime) if end_datetime else datetime.now()
+    tz = _user_tz()
+    end = datetime.fromisoformat(end_datetime) if end_datetime else datetime.now(tz)
     start = datetime.fromisoformat(start_datetime) if start_datetime else end - timedelta(days=1)
-    start = start if start.tzinfo else start.astimezone()
-    end = end if end.tzinfo else end.astimezone()
+    start = start if start.tzinfo else start.replace(tzinfo=tz)
+    end = end if end.tzinfo else end.replace(tzinfo=tz)
     if start >= end:
         raise ValueError("start_datetime must be before end_datetime")
     if max_points < 1:
@@ -630,7 +715,7 @@ def get_heart_rate(
     minutes = max(5, math.ceil((end - start).total_seconds() / 60 / max_points))
 
     samples = _heart_rate_samples(start, end)
-    series, time_weighted = _bucket_heart_rate(samples, start, timedelta(minutes=minutes))
+    series, time_weighted = _bucket_heart_rate(samples, start, timedelta(minutes=minutes), tz)
 
     by_source: dict[str, list[int]] = {}
     for sample in samples:
@@ -670,7 +755,9 @@ def _active_periods(activity_rows: list[dict[str, Any]]) -> list[dict[str, Any]]
         classes = row.get("class_5_min") or ""
         if not classes or not row.get("timestamp"):
             continue
-        day_start = datetime.fromisoformat(row["timestamp"])  # Oura's activity day starts at 4am local
+        # Oura's activity day starts at 4am local, with the ring's offset that day; periods keep that offset, as
+        # sleep and workout records do, instead of being converted to the server's zone.
+        day_start = datetime.fromisoformat(row["timestamp"])
         met = row.get("met") or {}
         met_items = met.get("items") or []
         met_start = datetime.fromisoformat(met["timestamp"]) if met.get("timestamp") else day_start
@@ -695,8 +782,8 @@ def _active_periods(activity_rows: list[dict[str, Any]]) -> list[dict[str, Any]]
                 periods.append(
                     {
                         "day": row["day"],
-                        "start": start.astimezone().isoformat(timespec="minutes"),
-                        "end": end.astimezone().isoformat(timespec="minutes"),
+                        "start": start.isoformat(timespec="minutes"),
+                        "end": end.isoformat(timespec="minutes"),
                         "minutes": (last - first + 1) * 5,
                         "high_minutes": span.count("5") * 5,
                         "medium_minutes": span.count("4") * 5,
