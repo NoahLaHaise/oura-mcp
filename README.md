@@ -8,8 +8,8 @@ A Model Context Protocol (MCP) server that gives Claude your Oura Ring data (sle
 |------|-------------|
 | `get_tool_guidelines` | Usage guidelines Claude reads before calling any other tool |
 | `get_personal_info` | Age, weight, height, biological sex |
-| `get_daily_overview` | One row per day: sleep score and hours, HRV, lowest HR, breathing rate, readiness, temperature, activity score, steps, calories, non-wear time, stress, resilience, SpO2, rest mode |
-| `get_trends` | Recent vs baseline averages, change (units, %, standard deviations), assessment, weekly slope, weekly averages, medians and min/max for up to 18 daily metrics over 2-52 weeks. Flags results driven by a single day and thin data. Excludes rest-mode days, today's partial activity and low-wear days for activity |
+| `get_daily_overview` | One row per day: sleep score and hours, HRV, lowest HR, breathing rate, readiness, temperature, activity score, steps, calories, non-wear time, stress, resilience, SpO2, rest mode, and whether the night is final or still pending |
+| `get_trends` | Recent vs baseline averages, change (units, %, standard deviations), assessment, weekly slope, weekly averages, medians and min/max for up to 18 daily metrics over 2-52 weeks. Flags results driven by a single day and thin data. Excludes rest-mode days, today's partial activity, a night Oura hasn't scored yet, and low-wear days (`low_wear_hours`, default 4) for activity |
 | `get_daily_sleep` | Daily sleep score and contributors |
 | `get_sleep` | Detailed sleep periods: stages, efficiency, latency, HR, HRV, breathing (optional 5-min series). Readiness lives in `get_readiness` |
 | `get_readiness` | Readiness score, temperature deviation and contributors |
@@ -27,12 +27,17 @@ A Model Context Protocol (MCP) server that gives Claude your Oura Ring data (sle
 
 Date ranges are `YYYY-MM-DD`, inclusive, defaulting to the last 7 days.
 
-Every tool returns one compact JSON payload (`{"rows": [...]}` for daily tools). "Today" and naive times follow the
-ring's current time zone (from its latest sleep or activity record), not the server's, and every timestamp carries the
-ring's UTC offset at the time. Today's still-accumulating rows carry `"is_partial": true` (`"activity_partial"` in
-`get_daily_overview`), the overview's `night_status` is `"pending"` until Oura scores today's night, and an empty
-result includes a `note` saying why.
-Bookkeeping fields (ids, algorithm versions, score deltas) are dropped to save tokens.
+Every tool returns one compact JSON payload (`{"rows": [...]}` for daily tools):
+
+- **Time zone:** "today" and datetimes without an offset follow the ring's current time zone (from its latest sleep
+  or activity record), not the server's. Every timestamp carries the ring's UTC offset at that time, so after
+  travel the offsets differ between days.
+- **Partial days:** today's still-accumulating activity and stress rows carry `"is_partial": true`
+  (`"activity_partial": true` in `get_daily_overview`).
+- **Unfinished nights:** the overview's `night_status` is `"final"` once Oura scores the night and `"pending"` until
+  then; a pending night's sleep numbers cover only part of it.
+- **Empty results** include a `note` saying why.
+- Bookkeeping fields (ids, algorithm versions, score deltas) are dropped to save tokens.
 
 ## Setup
 
